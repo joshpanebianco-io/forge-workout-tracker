@@ -79,6 +79,7 @@ function matches(value: unknown, expr: string): boolean {
   switch (op) {
     case "is": return arg === "null" ? value == null : String(value) === arg
     case "eq": return String(value) === arg
+    case "neq": return String(value) !== arg
     case "gte": return comparable(value) >= comparable(arg)
     case "lt": return comparable(value) < comparable(arg)
     case "in": return arg.slice(1, -1).split(",").map((a) => a.replace(/^"|"$/g, "")).includes(String(value))
@@ -90,6 +91,8 @@ export class FakePostgrest {
   tables: Tables
   log: { method: string; table: string; url: string }[] = []
   latencyMs = 0
+  // Real projects cap every response, silently. 1,000 is Supabase's default.
+  maxRows = 1000
   private holds: { match: (r: FakeRequest) => boolean; gate: Promise<void> }[] = []
 
   constructor(tables: Tables) {
@@ -143,17 +146,26 @@ export class FakePostgrest {
     return [...best.values()]
   }
 
-  private embed(table: string, row: Row, select: SelectNode[]): Row | null {
+  // `params` holds filters addressed to embedded tables ("sets.done",
+  // "sets.limit"): they narrow the embedded rows, and an !inner embed left with
+  // none drops its parent.
+  private embed(table: string, row: Row, select: SelectNode[], params: [string, string][]): Row | null {
     const out: Row = {}
     for (const node of select) {
       if (node.name === "*") { Object.assign(out, row); continue }
       if (!node.children) { out[node.name] = row[node.name] ?? null; continue }
       const rel = RELATIONS[table]?.[node.name]
       if (!rel) throw new Error(`fake-postgrest: no relation ${table} -> ${node.name}`)
+      const own = params
+        .filter(([k]) => k.startsWith(`${node.name}.`))
+        .map(([k, v]): [string, string] => [k.slice(node.name.length + 1), v])
+      const limit = own.find(([k]) => k === "limit")?.[1]
       const kids = this.rows(rel.table)
         .filter((k) => k[rel.foreign] === row[rel.local])
-        .map((k) => this.embed(rel.table, k, node.children!))
+        .filter((k) => own.every(([c, v]) => c === "limit" || c.includes(".") || matches(k[c], v)))
+        .map((k) => this.embed(rel.table, k, node.children!, own))
         .filter((k): k is Row => k !== null)
+        .slice(0, limit ? Number(limit) : undefined)
       if (node.inner && kids.length === 0) return null
       out[node.name] = rel.many ? kids : (kids[0] ?? null)
     }
@@ -194,12 +206,12 @@ export class FakePostgrest {
     if (table !== "personal_records" && !this.tables[table]) return json(404, { message: `unknown table ${table}` })
 
     const params = [...url.searchParams].filter(([k]) => !["select", "order", "limit", "offset", "columns", "on_conflict"].includes(k))
-    const filtered = this.rows(table).filter((r) => params.every(([k, v]) => matches(this.lookup(table, r, k), v)))
+    const filtered = this.rows(table).filter((r) => params.every(([k, v]) => k.includes(".") || matches(r[k], v)))
     const prefer = req.headers.prefer ?? ""
 
     if (req.method === "GET" || req.method === "HEAD") {
       const select = parseSelect(url.searchParams.get("select") ?? "*")
-      let rows = filtered.slice()
+      const rows = filtered.slice()
       const order = url.searchParams.get("order")
       if (order) {
         const [col, dir] = splitTop(order)[0].split(/\.(?=asc|desc)/)
@@ -210,11 +222,11 @@ export class FakePostgrest {
           return (x < y ? -1 : x > y ? 1 : 0) * (dir?.startsWith("desc") ? -1 : 1)
         })
       }
-      const total = rows.length
-      const limit = url.searchParams.get("limit")
-      if (limit) rows = rows.slice(0, Number(limit))
-      const out = rows.map((r) => this.embed(table, r, select)).filter((r) => r !== null)
-      const range = { "content-range": `${out.length ? `0-${out.length - 1}` : "*"}/${total}` }
+      const all = rows.map((r) => this.embed(table, r, select, params)).filter((r) => r !== null)
+      const offset = Number(url.searchParams.get("offset") ?? 0)
+      const limit = Math.min(Number(url.searchParams.get("limit") ?? Infinity), this.maxRows)
+      const out = all.slice(offset, offset + limit)
+      const range = { "content-range": `${out.length ? `${offset}-${offset + out.length - 1}` : "*"}/${all.length}` }
       if ((req.headers.accept ?? "").includes("vnd.pgrst.object")) {
         return out.length === 1 ? json(200, out[0], range) : json(406, { code: "PGRST116", message: "not a single row" })
       }

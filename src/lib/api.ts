@@ -152,6 +152,16 @@ function sharedFetch<T>(key: string | null, fetcher: () => Promise<T>): Promise<
   return entry.promise
 }
 
+// Reopening a tab reuses what was fetched in the last minute instead of asking
+// again. Any write in between moves mutationSeq, which makes everything stale.
+const FRESH_MS = 60_000
+const fetchedAt = new Map<string, { seq: number; at: number }>()
+
+function isFresh(key: string) {
+  const f = fetchedAt.get(key)
+  return f !== undefined && f.seq === mutationSeq && Date.now() - f.at < FRESH_MS
+}
+
 export function clearMemoryCache() {
   mutationSeq++
   memCache.clear()
@@ -227,6 +237,28 @@ function useRevalidationEpoch() {
   return revalidateEpoch
 }
 
+// Supabase truncates every response at a row cap (1,000 by default) without
+// reporting an error, so anything that reads a user's whole history has to page
+// through it. Pages are driven by the total count rather than by an assumed
+// page size, which keeps this right if the project's cap is ever changed.
+const PAGE_SIZE = 1000
+
+async function fetchAllRows<T>(
+  page: (from: number, to: number) => PromiseLike<{
+    data: T[] | null
+    count: number | null
+    error: unknown
+  }>,
+): Promise<T[]> {
+  const rows: T[] = []
+  for (;;) {
+    const { data, count, error } = await page(rows.length, rows.length + PAGE_SIZE - 1)
+    if (error) throw error
+    rows.push(...(data ?? []))
+    if (!data?.length || rows.length >= (count ?? 0)) return rows
+  }
+}
+
 type CacheOpts = {
   // Stable key for this hook call. Composed from the hook name + relevant
   // params. Omit to opt out of persistence entirely.
@@ -260,8 +292,20 @@ function useAsync<T>(
   const [error, setError] = React.useState<string | null>(null)
   const [version, setVersion] = React.useState(0)
   const settledRef = React.useRef(memHit !== undefined)
+  const fetchKey = cacheEnabled ? `${userId ?? "_"}:${cacheKey}` : null
 
+  // Switching to a key we already hold (another week, another period) shows it
+  // at once rather than leaving the previous key's rows up until a fetch lands.
+  const [dataKey, setDataKey] = React.useState(cacheKey)
+  if (dataKey !== cacheKey) {
+    setDataKey(cacheKey)
+    if (memHit !== undefined) setData(memHit)
+  }
+
+  const lastVersionRef = React.useRef(version)
   React.useEffect(() => {
+    const forced = version !== lastVersionRef.current
+    lastVersionRef.current = version
     let cancelled = false
     let networkSettled = false
 
@@ -294,9 +338,12 @@ function useAsync<T>(
     //      could return a pre-write snapshot and clobber the optimistic value
     //      we just applied (e.g. a tab remount racing a set toggle). The
     //      optimistic cache is already correct, so skipping the fetch is safe.
+    //  (d) what we have was fetched moments ago and nothing has changed since.
+    //      An explicit refetch() always goes through.
+    const fresh = memHit !== undefined && !forced && fetchKey !== null && isFresh(fetchKey)
     const queueBlocked =
       memHit !== undefined && (currentQueueLen > 0 || currentPendingWrites > 0)
-    if (!isOnline() || queueBlocked) {
+    if (!isOnline() || queueBlocked || fresh) {
       // Leave networkSettled false: no network result is coming, so the IDB
       // hydrate above is the only source of data on an offline cold start.
       if (!settledRef.current) {
@@ -319,7 +366,8 @@ function useAsync<T>(
     }
 
     const patchSeq = cacheEnabled ? cachePatchSeq.get(cacheKey!) : undefined
-    sharedFetch(cacheEnabled ? `${userId ?? "_"}:${cacheKey}` : null, fetcher)
+    const startSeq = mutationSeq
+    sharedFetch(fetchKey, fetcher)
       .then((d) => {
         if (cancelled) return
         if (cacheEnabled && cachePatchSeq.get(cacheKey!) !== patchSeq) {
@@ -330,6 +378,7 @@ function useAsync<T>(
         setError(null)
         if (cacheEnabled) {
           memCache.set(cacheKey!, d)
+          fetchedAt.set(fetchKey!, { seq: startSeq, at: Date.now() })
           writeCache(userId, cacheKey!, d).catch(() => { /* ignore */ })
           // Fan out the fresh value to any other hooks reading the same key
           // (e.g., the home screen and the workout screen both subscribing
@@ -716,7 +765,7 @@ export function useStats() {
           .select("started_at")
           .not("ended_at", "is", null)
           .order("started_at", { ascending: false })
-          .limit(200),
+          .limit(1000),
       ])
 
     const thisWeek = { workouts: 0, sets: 0, minutes: 0, prCount: 0 }
@@ -771,21 +820,23 @@ export function useHistoryStats() {
     monthStart.setDate(1)
     monthStart.setHours(0, 0, 0, 0)
 
-    const [monthRes, allRes] = await Promise.all([
+    const [monthRes, all] = await Promise.all([
       supabase
         .from("workouts")
         .select("*", { count: "exact", head: true })
         .gte("started_at", monthStart.toISOString())
         .not("ended_at", "is", null),
-      supabase
-        .from("workouts")
-        .select("started_at, duration_min")
-        .not("ended_at", "is", null)
-        .order("started_at", { ascending: true }),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("workouts")
+          .select("started_at, duration_min", { count: "exact" })
+          .not("ended_at", "is", null)
+          .order("started_at", { ascending: true })
+          .range(from, to),
+      ),
     ])
 
     const monthCount = monthRes.count ?? 0
-    const all = allRes.data ?? []
     let avgHoursPerWeek = 0
     if (all.length > 0) {
       const totalMinutes = all.reduce((a, w) => a + (w.duration_min ?? 0), 0)
@@ -851,20 +902,27 @@ export function useTrainedExercises() {
   const epoch = useOverrideEpoch()
   return useAsync<TrainedExercise[]>(async () => {
     if (!user) return []
-    const [{ data, error }, overrides] = await Promise.all([
-      supabase
-        .from("workout_exercises")
-        .select(`
-          exercise_id,
-          workout_id,
-          exercises ( id, name, muscle ),
-          workouts!inner ( started_at, ended_at ),
-          sets ( done )
-        `)
-        .not("workouts.ended_at", "is", null),
+    // One completed set is enough to know the exercise was trained, so ask for
+    // just that rather than every set ever logged.
+    const [data, overrides] = await Promise.all([
+      fetchAllRows((from, to) =>
+        supabase
+          .from("workout_exercises")
+          .select(`
+            exercise_id,
+            workout_id,
+            exercises ( id, name, muscle ),
+            workouts!inner ( started_at, ended_at ),
+            sets!inner ( id )
+          `, { count: "exact" })
+          .not("workouts.ended_at", "is", null)
+          .eq("sets.done", true)
+          .limit(1, { referencedTable: "sets" })
+          .order("id")
+          .range(from, to),
+      ),
       getOverridesMap(user.id),
     ])
-    if (error) throw error
 
     const grouped = new Map<string, {
       name: string
@@ -873,9 +931,7 @@ export function useTrainedExercises() {
       lastTrained: string
     }>()
 
-    for (const we of (data ?? []) as any[]) {
-      const hasDone = (we.sets ?? []).some((s: any) => s.done)
-      if (!hasDone) continue
+    for (const we of data) {
       const ex = we.exercises
       if (!ex) continue
       const cur = grouped.get(ex.id) ?? {
@@ -885,7 +941,7 @@ export function useTrainedExercises() {
         lastTrained: "",
       }
       cur.workoutIds.add(we.workout_id)
-      const startedAt = we.workouts?.started_at as string | undefined
+      const startedAt = we.workouts?.started_at
       if (startedAt && startedAt > cur.lastTrained) cur.lastTrained = startedAt
       grouped.set(ex.id, cur)
     }
@@ -1114,23 +1170,25 @@ export function useTrends(period: TrendsPeriod) {
     const startDate = periodStart(period, earliestWorkout)
 
     const [
-      { data: workouts, error: wErr },
+      workouts,
       { data: prData, error: pErr },
       overrides,
     ] = await Promise.all([
-      supabase
-        .from("workouts")
-        .select(`
-          id, started_at, duration_min,
-          workout_exercises (
-            exercises ( muscle ),
-            sets ( done )
-          )
-        `)
-        .gte("started_at", startDate.toISOString())
-        .not("ended_at", "is", null)
-        .order("started_at", { ascending: true })
-        .limit(2000),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("workouts")
+          .select(`
+            id, started_at, duration_min,
+            workout_exercises (
+              exercises ( muscle ),
+              sets ( done )
+            )
+          `, { count: "exact" })
+          .gte("started_at", startDate.toISOString())
+          .not("ended_at", "is", null)
+          .order("started_at", { ascending: true })
+          .range(from, to),
+      ),
       supabase
         .from("personal_records")
         .select("exercise_id, weight_kg, reps, estimated_1rm, achieved_at, exercises(name)")
@@ -1138,7 +1196,6 @@ export function useTrends(period: TrendsPeriod) {
         .order("achieved_at", { ascending: false }),
       getOverridesMap(user.id),
     ])
-    if (wErr) throw wErr
     if (pErr) throw pErr
 
     const byMuscle = new Map<MuscleGroup, number>()
@@ -2147,43 +2204,40 @@ async function fetchLastSessionSetsByExercise(
   exerciseIds: string[],
   excludeWorkoutId: string | null,
 ): Promise<Map<string, LastSessionSet[]>> {
-  if (exerciseIds.length === 0) return new Map()
-  const { data, error } = await supabase
-    .from("workout_exercises")
-    .select(`
-      id, exercise_id,
-      workouts!inner ( id, started_at, ended_at ),
-      sets ( set_number, weight_kg, reps, rest_seconds, done )
-    `)
-    .in("exercise_id", exerciseIds)
-    .not("workouts.ended_at", "is", null)
-  if (error) throw error
-
-  const newest = new Map<string, { startedAt: string; sets: LastSessionSet[] }>()
-  for (const we of (data ?? []) as any[]) {
-    if (excludeWorkoutId && we.workouts?.id === excludeWorkoutId) continue
-    const startedAt = we.workouts?.started_at as string | undefined
-    if (!startedAt) continue
-    const doneSets: LastSessionSet[] = (we.sets ?? [])
-      .filter((s: any) => s.done)
-      .map((s: any) => ({
-        set_number: s.set_number,
-        weight_kg: Number(s.weight_kg),
-        reps: s.reps,
-        rest_seconds: s.rest_seconds ?? null,
-      }))
-    if (doneSets.length === 0) continue
-    const cur = newest.get(we.exercise_id)
-    if (!cur || startedAt > cur.startedAt) {
-      newest.set(we.exercise_id, { startedAt, sets: doneSets })
-    }
-  }
   const out = new Map<string, LastSessionSet[]>()
-  for (const [exerciseId, v] of newest) {
-    out.set(
-      exerciseId,
-      v.sets.sort((a, b) => a.set_number - b.set_number),
-    )
+  let missing = exerciseIds
+  // Newest sessions first, a small page at a time. One page nearly always
+  // covers a routine; otherwise ask again for only the exercises still missing.
+  // Every row holds a completed set, so a full page always finds at least one.
+  while (missing.length > 0) {
+    const pageSize = Math.max(20, missing.length * 5)
+    let query = supabase
+      .from("workout_exercises")
+      .select(`
+        exercise_id,
+        workouts!inner ( started_at, ended_at ),
+        sets!inner ( set_number, weight_kg, reps, rest_seconds )
+      `)
+      .in("exercise_id", missing)
+      .not("workouts.ended_at", "is", null)
+      .eq("sets.done", true)
+      .order("workouts(started_at)", { ascending: false })
+      .limit(pageSize)
+    if (excludeWorkoutId) query = query.neq("workout_id", excludeWorkoutId)
+    const { data, error } = await query
+    if (error) throw error
+
+    for (const we of data) {
+      if (out.has(we.exercise_id)) continue
+      out.set(
+        we.exercise_id,
+        we.sets
+          .map((s) => ({ ...s, weight_kg: Number(s.weight_kg) }))
+          .sort((a, b) => a.set_number - b.set_number),
+      )
+    }
+    if (data.length < pageSize) break
+    missing = missing.filter((id) => !out.has(id))
   }
   return out
 }

@@ -113,16 +113,22 @@ it("finishes saving a start whose connection dropped halfway", async () => {
 })
 
 it("keeps a set ticked off when an older response arrives afterwards", async () => {
+  // Reopening a tab only refetches once a minute has passed.
+  let skipped = 0
+  const real = Date.now.bind(Date)
+  vi.spyOn(Date, "now").mockImplementation(() => real() + skipped * 61_000)
   await launch((m) => <m.App />)
   await openWorkoutTab()
   await userEvent.click(screen.getByText("Push Day"))
   await screen.findByText("Finish workout")
   await settle()
   for (const s of backend.tables.sets) Object.assign(s, { weight_kg: 60, reps: 8 })
+  skipped++
   await userEvent.click(screen.getByText("Home"))
   await screen.findByText("0 of 6 sets", { exact: false })
   await settle()
 
+  skipped++
   const release = backend.hold((r) => r.method === "GET" && r.url.includes("ended_at=is.null"))
   await userEvent.click(screen.getByText("Workout"))
   await userEvent.click((await screen.findAllByLabelText("Mark set 1 done"))[0])
