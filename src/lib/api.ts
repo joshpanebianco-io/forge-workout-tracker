@@ -2,11 +2,12 @@ import * as React from "react"
 import { supabase } from "./supabase"
 import { useAuth } from "./auth"
 import {
-  addDays, startOfWeek, startOfMonth, startOfDay, localDayKey, localMonthKey,
+  addDays, startOfWeek, startOfMonth, startOfDay, localDayKey, localMonthKey, weekStreak,
 } from "./utils"
+import { MAX_SESSION_MIN, sessionDeadline } from "./session-limit"
 import { readCache, writeCache, dropUserCache } from "./cache"
 import {
-  runMutation, subscribeQueueLength, subscribePendingWrites, onDrainComplete,
+  runMutation, drainQueue, getQueueLength, subscribeQueueLength, subscribePendingWrites, onDrainComplete,
 } from "./mutation-queue"
 import { isOnline } from "./network"
 import type {
@@ -32,27 +33,43 @@ function rowToExercise(
 // per-user exercise name overrides
 // ---------------------------------------------------------------------
 let overridesCache: { userId: string; map: Map<string, string> } | null = null
+let overridesInflight: { userId: string; epoch: number; promise: Promise<Map<string, string>> } | null = null
 const overrideListeners = new Set<() => void>()
 let overrideEpoch = 0
 
 function invalidateOverrides() {
   overridesCache = null
+  mutationSeq++
   overrideEpoch++
   overrideListeners.forEach((cb) => cb())
 }
 
 async function getOverridesMap(userId: string): Promise<Map<string, string>> {
   if (overridesCache?.userId === userId) return overridesCache.map
-  const { data, error } = await supabase
-    .from("exercise_overrides")
-    .select("exercise_id, name")
-    .eq("user_id", userId)
-  if (error) throw error
-  const map = new Map<string, string>(
-    (data ?? []).map((r: any) => [r.exercise_id as string, r.name as string]),
-  )
-  overridesCache = { userId, map }
-  return map
+  // Several hooks need this map on the same screen, so they share one request.
+  if (overridesInflight?.userId === userId && overridesInflight.epoch === overrideEpoch) {
+    return overridesInflight.promise
+  }
+  const epoch = overrideEpoch
+  const promise = (async () => {
+    const { data, error } = await supabase
+      .from("exercise_overrides")
+      .select("exercise_id, name")
+      .eq("user_id", userId)
+    if (error) throw error
+    const map = new Map<string, string>(
+      (data ?? []).map((r) => [r.exercise_id, r.name]),
+    )
+    // A rename while this was in flight makes the result stale; don't keep it.
+    if (epoch === overrideEpoch) overridesCache = { userId, map }
+    return map
+  })()
+  const entry = { userId, epoch, promise }
+  overridesInflight = entry
+  promise.catch(() => { /* surfaced to the awaiting hooks */ }).finally(() => {
+    if (overridesInflight === entry) overridesInflight = null
+  })
+  return promise
 }
 
 function useOverrideEpoch() {
@@ -114,7 +131,29 @@ function notifyCacheChange(key: string) {
   for (const cb of Array.from(set)) cb()
 }
 
+// Bumped by anything that can change what the server would return. Two hooks
+// may share one in-flight fetch only while this hasn't moved.
+let mutationSeq = 0
+// Per-key count of optimistic writes. A fetch that started before a patch to
+// its own key is carrying a pre-write snapshot and must not overwrite it.
+const cachePatchSeq = new Map<string, number>()
+const inflightFetches = new Map<string, { seq: number; promise: Promise<unknown> }>()
+
+function sharedFetch<T>(key: string | null, fetcher: () => Promise<T>): Promise<T> {
+  if (key === null) return fetcher()
+  const existing = inflightFetches.get(key)
+  if (existing && existing.seq === mutationSeq) return existing.promise as Promise<T>
+  const entry = { seq: mutationSeq, promise: fetcher() }
+  inflightFetches.set(key, entry)
+  const release = () => {
+    if (inflightFetches.get(key) === entry) inflightFetches.delete(key)
+  }
+  entry.promise.then(release, release)
+  return entry.promise
+}
+
 export function clearMemoryCache() {
+  mutationSeq++
   memCache.clear()
 }
 
@@ -130,6 +169,8 @@ async function patchCache<T>(
   const inMem = memCache.get(key) as T | undefined
   const prev = inMem !== undefined ? inMem : await readCache<T>(userId, key)
   const next = updater(prev)
+  mutationSeq++
+  cachePatchSeq.set(key, (cachePatchSeq.get(key) ?? 0) + 1)
   memCache.set(key, next)
   notifyCacheChange(key)
   await writeCache(userId, key, next)
@@ -143,6 +184,7 @@ let revalidateEpoch = 0
 const revalidateListeners = new Set<() => void>()
 
 function pulseRevalidation() {
+  mutationSeq++
   revalidateEpoch++
   revalidateListeners.forEach((cb) => cb())
 }
@@ -165,8 +207,14 @@ if (typeof window !== "undefined") {
 let currentQueueLen = 0
 let currentPendingWrites = 0
 if (typeof window !== "undefined") {
-  subscribeQueueLength((n) => { currentQueueLen = n })
-  subscribePendingWrites((n) => { currentPendingWrites = n })
+  subscribeQueueLength((n) => {
+    if (n !== currentQueueLen) mutationSeq++
+    currentQueueLen = n
+  })
+  subscribePendingWrites((n) => {
+    if (n !== currentPendingWrites) mutationSeq++
+    currentPendingWrites = n
+  })
 }
 
 function useRevalidationEpoch() {
@@ -249,7 +297,8 @@ function useAsync<T>(
     const queueBlocked =
       memHit !== undefined && (currentQueueLen > 0 || currentPendingWrites > 0)
     if (!isOnline() || queueBlocked) {
-      networkSettled = true
+      // Leave networkSettled false: no network result is coming, so the IDB
+      // hydrate above is the only source of data on an offline cold start.
       if (!settledRef.current) {
         if (memHit !== undefined) {
           settledRef.current = true
@@ -269,9 +318,14 @@ function useAsync<T>(
       return () => { cancelled = true }
     }
 
-    fetcher()
+    const patchSeq = cacheEnabled ? cachePatchSeq.get(cacheKey!) : undefined
+    sharedFetch(cacheEnabled ? `${userId ?? "_"}:${cacheKey}` : null, fetcher)
       .then((d) => {
         if (cancelled) return
+        if (cacheEnabled && cachePatchSeq.get(cacheKey!) !== patchSeq) {
+          setVersion((v) => v + 1)
+          return
+        }
         setData(d)
         setError(null)
         if (cacheEnabled) {
@@ -331,22 +385,63 @@ function useAsync<T>(
 // ---------------------------------------------------------------------
 // exercises
 // ---------------------------------------------------------------------
+async function fetchExercises(userId: string | null): Promise<Exercise[]> {
+  const [{ data, error }, overrides] = await Promise.all([
+    supabase
+      .from("exercises")
+      .select("id, name, muscle, equipment, user_id")
+      .order("name"),
+    userId ? getOverridesMap(userId) : Promise.resolve(new Map<string, string>()),
+  ])
+  if (error) throw error
+  return (data ?? [])
+    .map((r) => rowToExercise(r, overrides))
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
 export function useExercises() {
   const { user } = useAuth()
   const epoch = useOverrideEpoch()
-  return useAsync<Exercise[]>(async () => {
-    const [{ data, error }, overrides] = await Promise.all([
-      supabase
-        .from("exercises")
-        .select("id, name, muscle, equipment, user_id")
-        .order("name"),
-      user ? getOverridesMap(user.id) : Promise.resolve(new Map<string, string>()),
-    ])
-    if (error) throw error
-    return (data ?? [])
-      .map((r) => rowToExercise(r, overrides))
-      .sort((a, b) => a.name.localeCompare(b.name))
-  }, [user?.id, epoch], [], { cacheKey: "exercises", userId: user?.id ?? null })
+  return useAsync<Exercise[]>(
+    () => fetchExercises(user?.id ?? null),
+    [user?.id, epoch], [], { cacheKey: "exercises", userId: user?.id ?? null },
+  )
+}
+
+async function readExercises(userId: string | null): Promise<Exercise[] | undefined> {
+  return (memCache.get("exercises") as Exercise[] | undefined)
+    ?? await readCache<Exercise[]>(userId, "exercises")
+}
+
+// The exercise list is otherwise only loaded by the exercise picker, so a
+// device that has never opened one would have no names to show for a routine
+// started offline. Fetches only when nothing is cached.
+export async function ensureExercisesCached(userId: string): Promise<void> {
+  if (!isOnline() || (await readExercises(userId))) return
+  const fresh = await sharedFetch(`${userId}:exercises`, () => fetchExercises(userId))
+  if (memCache.has("exercises")) return
+  memCache.set("exercises", fresh)
+  notifyCacheChange("exercises")
+  await writeCache(userId, "exercises", fresh)
+}
+
+// Name, muscle and equipment for the given exercises. Served from cache when
+// it covers them all; otherwise asks the server, so an optimistic workout is
+// never built from placeholder names while the real ones are a request away.
+async function resolveExercises(
+  userId: string | null,
+  exerciseIds: string[],
+): Promise<(id: string) => Exercise> {
+  const byId = new Map((await readExercises(userId) ?? []).map((e) => [e.id, e]))
+  if (isOnline() && exerciseIds.some((id) => !byId.has(id))) {
+    try {
+      const fresh = await sharedFetch(`${userId ?? "_"}:exercises`, () => fetchExercises(userId))
+      for (const e of fresh) byId.set(e.id, e)
+    } catch { /* fall through to whatever is cached */ }
+  }
+  return (id) => byId.get(id) ?? {
+    id, name: "Exercise", muscle: "Full Body", equipment: "Barbell", userId: null,
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -595,22 +690,34 @@ export function useStats() {
         totalWorkouts: 0,
       }
     }
-    const { count: total } = await supabase
-      .from("workouts")
-      .select("*", { count: "exact", head: true })
-      .not("ended_at", "is", null)
-
     const thisWeekStart = startOfWeek(new Date())
     const lastWeekStart = addDays(thisWeekStart, -7)
 
-    const { data: recent } = await supabase
-      .from("workouts")
-      .select(`
-        started_at, duration_min, ended_at,
-        workout_exercises ( sets ( done ) )
-      `)
-      .gte("started_at", lastWeekStart.toISOString())
-      .not("ended_at", "is", null)
+    const [{ count: total }, { data: recent }, { data: prDates }, { data: allDates }] =
+      await Promise.all([
+        supabase
+          .from("workouts")
+          .select("*", { count: "exact", head: true })
+          .not("ended_at", "is", null),
+        supabase
+          .from("workouts")
+          .select(`
+            started_at, duration_min, ended_at,
+            workout_exercises ( sets ( done ) )
+          `)
+          .gte("started_at", lastWeekStart.toISOString())
+          .not("ended_at", "is", null),
+        supabase
+          .from("personal_records")
+          .select("achieved_at")
+          .gte("achieved_at", lastWeekStart.toISOString()),
+        supabase
+          .from("workouts")
+          .select("started_at")
+          .not("ended_at", "is", null)
+          .order("started_at", { ascending: false })
+          .limit(200),
+      ])
 
     const thisWeek = { workouts: 0, sets: 0, minutes: 0, prCount: 0 }
     const lastWeek = { workouts: 0, sets: 0, minutes: 0, prCount: 0 }
@@ -626,10 +733,6 @@ export function useStats() {
       }
     }
 
-    const { data: prDates } = await supabase
-      .from("personal_records")
-      .select("achieved_at")
-      .gte("achieved_at", lastWeekStart.toISOString())
     for (const pr of prDates ?? []) {
       if (!pr.achieved_at) continue
       const d = new Date(pr.achieved_at)
@@ -637,29 +740,10 @@ export function useStats() {
       bucket.prCount++
     }
 
-    // streak: count consecutive weeks (back from current) with >= 1 workout
-    const { data: allDates } = await supabase
-      .from("workouts")
-      .select("started_at")
-      .not("ended_at", "is", null)
-      .order("started_at", { ascending: false })
-      .limit(200)
-
-    const weekKeys = new Set<string>()
-    for (const w of allDates ?? []) {
-      weekKeys.add(localDayKey(startOfWeek(new Date(w.started_at))))
-    }
-    let streak = 0
-    let cursor = startOfWeek(new Date())
-    while (weekKeys.has(localDayKey(cursor))) {
-      streak++
-      cursor = addDays(cursor, -7)
-    }
-
     return {
       thisWeek,
       lastWeek,
-      streak,
+      streak: weekStreak((allDates ?? []).map((w) => w.started_at)),
       totalWorkouts: total ?? 0,
     }
   }, [user?.id], {
@@ -1005,6 +1089,7 @@ function periodStart(period: TrendsPeriod, earliest: Date | null): Date {
 
 export function useTrends(period: TrendsPeriod) {
   const { user } = useAuth()
+  const epoch = useOverrideEpoch()
   return useAsync<TrendsData>(async () => {
     const empty: TrendsData = {
       summary: { sessions: 0, sets: 0, prCount: 0, totalMinutes: 0, avgSessionMinutes: 0, avgSessionsPerWeek: 0, weeksInPeriod: 0 },
@@ -1028,26 +1113,32 @@ export function useTrends(period: TrendsPeriod) {
     }
     const startDate = periodStart(period, earliestWorkout)
 
-    const { data: workouts, error: wErr } = await supabase
-      .from("workouts")
-      .select(`
-        id, started_at, duration_min,
-        workout_exercises (
-          exercises ( muscle ),
-          sets ( done )
-        )
-      `)
-      .gte("started_at", startDate.toISOString())
-      .not("ended_at", "is", null)
-      .order("started_at", { ascending: true })
-      .limit(2000)
+    const [
+      { data: workouts, error: wErr },
+      { data: prData, error: pErr },
+      overrides,
+    ] = await Promise.all([
+      supabase
+        .from("workouts")
+        .select(`
+          id, started_at, duration_min,
+          workout_exercises (
+            exercises ( muscle ),
+            sets ( done )
+          )
+        `)
+        .gte("started_at", startDate.toISOString())
+        .not("ended_at", "is", null)
+        .order("started_at", { ascending: true })
+        .limit(2000),
+      supabase
+        .from("personal_records")
+        .select("exercise_id, weight_kg, reps, estimated_1rm, achieved_at, exercises(name)")
+        .gte("achieved_at", startDate.toISOString())
+        .order("achieved_at", { ascending: false }),
+      getOverridesMap(user.id),
+    ])
     if (wErr) throw wErr
-
-    const { data: prData, error: pErr } = await supabase
-      .from("personal_records")
-      .select("exercise_id, weight_kg, reps, estimated_1rm, achieved_at, exercises(name)")
-      .gte("achieved_at", startDate.toISOString())
-      .order("achieved_at", { ascending: false })
     if (pErr) throw pErr
 
     const byMuscle = new Map<MuscleGroup, number>()
@@ -1178,7 +1269,7 @@ export function useTrends(period: TrendsPeriod) {
 
     const prs: PR[] = (prData ?? []).map((r: any) => ({
       exerciseId: r.exercise_id,
-      exerciseName: r.exercises?.name ?? "",
+      exerciseName: overrides.get(r.exercise_id) ?? r.exercises?.name ?? "",
       weight: Number(r.weight_kg),
       reps: r.reps,
       date: r.achieved_at,
@@ -1201,7 +1292,7 @@ export function useTrends(period: TrendsPeriod) {
       prs,
       bucket: useDaily ? "day" : useMonthly ? "month" : "week",
     }
-  }, [user?.id, period], {
+  }, [user?.id, period, epoch], {
     summary: { sessions: 0, sets: 0, prCount: 0, totalMinutes: 0, avgSessionMinutes: 0, avgSessionsPerWeek: 0, weeksInPeriod: 0 },
     weekly: [],
     muscleAvg: [],
@@ -1370,7 +1461,11 @@ export async function addSet(
   return newSet
 }
 
-export async function finishWorkout(workoutId: string, durationMin: number) {
+export async function finishWorkout(
+  workoutId: string,
+  durationMin: number,
+  opts: { endedAt?: string; onlyIfOpen?: boolean } = {},
+) {
   const userId = await activeUserId()
 
   // Snapshot the active workout's full state BEFORE we clear "active". We
@@ -1429,8 +1524,51 @@ export async function finishWorkout(workoutId: string, durationMin: number) {
   await runMutation("finishWorkout", {
     workoutId,
     durationMin,
-    endedAt: new Date().toISOString(),
+    endedAt: opts.endedAt ?? new Date().toISOString(),
+    onlyIfOpen: opts.onlyIfOpen ?? false,
   })
+}
+
+const autoClosing = new Map<string, Promise<Workout | null>>()
+
+// Save a session that has run past the limit, stamped as ending at the limit
+// itself rather than whenever the app happened to notice — a session forgotten
+// overnight should read 2h, not 14h. Resolves to the workout that was closed,
+// or null if it turned out to be finished or deleted on another device.
+export function autoCloseWorkout(workout: Workout): Promise<Workout | null> {
+  const running = autoClosing.get(workout.id)
+  if (running) return running
+  const promise = closeAtLimit(workout).finally(() => autoClosing.delete(workout.id))
+  autoClosing.set(workout.id, promise)
+  return promise
+}
+
+async function closeAtLimit(workout: Workout): Promise<Workout | null> {
+  const userId = await activeUserId()
+  // This device's copy may be stale, so ask the server first. Flush queued
+  // writes before asking — they may include this very workout's start or finish.
+  if (isOnline()) await drainQueue()
+  if (isOnline() && (await getQueueLength()) === 0) {
+    const { data, error } = await supabase
+      .from("workouts")
+      .select("id, ended_at")
+      .eq("id", workout.id)
+      .maybeSingle()
+    if (!error && (!data || data.ended_at !== null)) {
+      await patchActiveWorkout(userId, (w) => (w.id === workout.id ? null : w))
+      pulseRevalidation()
+      return null
+    }
+  }
+  const latest = await readActive(userId)
+  const closing = latest?.id === workout.id ? latest : workout
+  await finishWorkout(workout.id, MAX_SESSION_MIN, {
+    endedAt: new Date(sessionDeadline(workout.date)).toISOString(),
+    onlyIfOpen: true,
+  })
+  // Home and Stats totals were read before this session counted.
+  pulseRevalidation()
+  return { ...closing, durationMin: MAX_SESSION_MIN }
 }
 
 export async function startEmptyWorkout(userId: string, title = "Quick session") {
@@ -1453,8 +1591,29 @@ export async function startEmptyWorkout(userId: string, title = "Quick session")
     exercises: [],
   }
   await patchCache<Workout | null>(userId, "active", () => synthetic)
-  await runMutation("startEmptyWorkout", { id, userId, title, startedAt })
+  try {
+    await runMutation("startEmptyWorkout", { id, userId, title, startedAt })
+  } catch (e) {
+    throw await undoFailedStart(userId, id, e)
+  }
   return id
+}
+
+// The server refused the new workout, so take the optimistic one back down —
+// otherwise the user logs a whole session into a row that doesn't exist. The
+// usual cause is a session already open on another device (one open workout
+// per user is enforced by a unique index); refetching brings that one up.
+async function undoFailedStart(userId: string, workoutId: string, cause: unknown): Promise<Error> {
+  await patchCache<Workout | null>(userId, "active", (prev) =>
+    prev?.id === workoutId ? null : prev ?? null,
+  )
+  pulseRevalidation()
+  const { code, message } = cause as { code?: string; message?: string }
+  return new Error(
+    code === "23505"
+      ? "You already have an active workout on another device. Finish or discard it first."
+      : message ?? "Couldn't start the workout. Please try again.",
+  )
 }
 
 export async function startWorkoutFromRoutine(routineId: string, userId: string) {
@@ -1464,10 +1623,6 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
     throw new Error("You already have an active workout. Finish or discard it first.")
   }
 
-  // Read routine + exercise metadata from the cache. We need exercise objects
-  // (name, muscle, equipment) to render the synthetic active workout the
-  // user sees while offline — these come from the "exercises" cache rather
-  // than another network round-trip.
   const routines = (memCache.get("routines") as Routine[] | undefined)
     ?? await readCache<Routine[]>(userId, "routines")
     ?? []
@@ -1475,11 +1630,6 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
   if (!routine) {
     throw new Error("Routine not found locally. Open the app while online to sync first.")
   }
-  const exercises = (memCache.get("exercises") as Exercise[] | undefined)
-    ?? await readCache<Exercise[]>(userId, "exercises")
-    ?? []
-  const exerciseById = new Map(exercises.map((e) => [e.id, e]))
-
   // Prefill from last session, baked into the payload so replay is
   // deterministic. getLastByExercise hits the server when online (and
   // refreshes the cache) but falls back to whatever's already cached when
@@ -1488,11 +1638,11 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
   // app online.
   const workoutId = crypto.randomUUID()
   const startedAt = new Date().toISOString()
-  const lastByExercise = await getLastByExercise(
-    userId,
-    routine.exercises.map((re) => re.exerciseId),
-    workoutId,
-  )
+  const exerciseIds = routine.exercises.map((re) => re.exerciseId)
+  const [lastByExercise, exerciseFor] = await Promise.all([
+    getLastByExercise(userId, exerciseIds, workoutId),
+    resolveExercises(userId, exerciseIds),
+  ])
 
   type WeRow = {
     workoutExerciseId: string
@@ -1523,28 +1673,19 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
     return { workoutExerciseId, exerciseId: re.exerciseId, position: i + 1, sets }
   })
 
-  const syntheticExercises: ExerciseLog[] = weRows.map((we) => {
-    const ex = exerciseById.get(we.exerciseId) ?? {
-      id: we.exerciseId,
-      name: "Exercise",
-      muscle: "Full Body" as MuscleGroup,
-      equipment: "Barbell" as Exercise["equipment"],
-      userId: null,
-    }
-    return {
-      id: we.workoutExerciseId,
-      position: we.position,
-      exercise: ex,
-      sets: we.sets.map((s) => ({
-        id: s.id,
-        setNumber: s.setNumber,
-        weight: s.weight,
-        reps: s.reps,
-        rest: s.rest ?? undefined,
-        done: false,
-      })),
-    }
-  })
+  const syntheticExercises: ExerciseLog[] = weRows.map((we) => ({
+    id: we.workoutExerciseId,
+    position: we.position,
+    exercise: exerciseFor(we.exerciseId),
+    sets: we.sets.map((s) => ({
+      id: s.id,
+      setNumber: s.setNumber,
+      weight: s.weight,
+      reps: s.reps,
+      rest: s.rest ?? undefined,
+      done: false,
+    })),
+  }))
   const synthetic: Workout = {
     id: workoutId,
     title: routine.name,
@@ -1554,14 +1695,18 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
     routineId,
   }
   await patchCache<Workout | null>(userId, "active", () => synthetic)
-  await runMutation("startWorkoutFromRoutine", {
-    workoutId,
-    userId,
-    routineId,
-    title: routine.name,
-    startedAt,
-    workoutExercises: weRows,
-  })
+  try {
+    await runMutation("startWorkoutFromRoutine", {
+      workoutId,
+      userId,
+      routineId,
+      title: routine.name,
+      startedAt,
+      workoutExercises: weRows,
+    })
+  } catch (e) {
+    throw await undoFailedStart(userId, workoutId, e)
+  }
   return workoutId
 }
 
@@ -1655,18 +1800,12 @@ export async function addExerciseToWorkout(
   const userId = await activeUserId()
   // Prefill via the cached wrapper: server-fresh when online, falls back to
   // cached last-session values when offline. Empty map → zero prefill.
-  const lastByExercise = await getLastByExercise(userId, [exerciseId], workoutId)
+  const [lastByExercise, exerciseFor] = await Promise.all([
+    getLastByExercise(userId, [exerciseId], workoutId),
+    resolveExercises(userId, [exerciseId]),
+  ])
   const prefill = pickPrefillFor(1, lastByExercise.get(exerciseId))
-  const exercises = (memCache.get("exercises") as Exercise[] | undefined)
-    ?? await readCache<Exercise[]>(userId, "exercises")
-    ?? []
-  const exercise = exercises.find((e) => e.id === exerciseId) ?? {
-    id: exerciseId,
-    name: "Exercise",
-    muscle: "Full Body" as MuscleGroup,
-    equipment: "Barbell" as Exercise["equipment"],
-    userId: null,
-  }
+  const exercise = exerciseFor(exerciseId)
   const initialSet: SetEntry = {
     id: initialSetId,
     setNumber: 1,
@@ -1767,10 +1906,17 @@ export async function createExercise(
 
 export async function deleteExercise(exerciseId: string) {
   const userId = await activeUserId()
+  const before = await readExercises(userId)
   await patchCache<Exercise[]>(userId, "exercises", (prev) =>
     (prev ?? []).filter((e) => e.id !== exerciseId),
   )
-  await runMutation("deleteExercise", { exerciseId })
+  try {
+    await runMutation("deleteExercise", { exerciseId })
+  } catch (e) {
+    // Commonly refused because a workout or routine still uses it.
+    if (before) await patchCache<Exercise[]>(userId, "exercises", () => before)
+    throw e
+  }
 }
 
 export async function renameExercise(
@@ -1779,6 +1925,12 @@ export async function renameExercise(
   name: string,
 ) {
   const trimmed = name.trim()
+  await patchActiveWorkout(userId, (w) => ({
+    ...w,
+    exercises: w.exercises.map((e) =>
+      e.exercise.id === exercise.id ? { ...e, exercise: { ...e.exercise, name: trimmed } } : e,
+    ),
+  }))
   if (exercise.userId === null) {
     // Stock exercise — name override lives in a separate table. Update the
     // in-memory override map so the new name shows up immediately, even
@@ -1964,6 +2116,9 @@ async function getLastByExercise(
   if (exerciseIds.length === 0) return new Map()
   const cacheKey = "prefill"
   try {
+    // Fail straight to the cache: supabase-js retries a failed read with
+    // backoff, which would leave an offline Start spinning for ~7 seconds.
+    if (!isOnline()) throw new Error("offline")
     const fresh = await fetchLastSessionSetsByExercise(exerciseIds, excludeWorkoutId)
     const prior =
       (memCache.get(cacheKey) as Record<string, LastSessionSet[]> | undefined)

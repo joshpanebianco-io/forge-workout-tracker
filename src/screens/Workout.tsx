@@ -5,7 +5,7 @@ import {
 } from "lucide-react"
 import { ScreenHeader } from "@/components/ScreenHeader"
 import { Card } from "@/components/ui/card"
-import { Button } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import {
   useActiveWorkout, useRoutines, toggleSetDone, addSet, finishWorkout,
@@ -18,13 +18,25 @@ import { SetEditorSheet, type SetPatch } from "@/components/SetEditorSheet"
 import { WorkoutTitleEditSheet } from "@/components/WorkoutTitleEditSheet"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import type { Exercise, ExerciseLog, SetEntry, Workout as WorkoutType } from "@/lib/types"
-import { cn } from "@/lib/utils"
+import { cn, fmtElapsed } from "@/lib/utils"
 import { useWorkoutSession, useTick, RestDefaults } from "@/lib/session"
+import { CLOSE_WARNING_MIN, sessionDeadline } from "@/lib/session-limit"
 
 function DurationDisplay({ startedAt }: { startedAt: number }) {
   const now = useTick(1000)
   const elapsed = Math.max(0, Math.floor((now - startedAt) / 1000))
   return <>{fmtElapsed(elapsed)}</>
+}
+
+function AutoCloseHint({ startedAt }: { startedAt: string }) {
+  const now = useTick(15_000)
+  const minutesLeft = Math.ceil((sessionDeadline(startedAt) - now) / 60_000)
+  if (minutesLeft > CLOSE_WARNING_MIN) return null
+  return (
+    <p role="status" className="px-4 pb-3 text-center text-xs text-muted-foreground">
+      Auto-saves at 2 hours · <span className="num font-semibold text-foreground">{Math.max(1, minutesLeft)} min</span> left
+    </p>
+  )
 }
 
 function RestTimerCard({ endsAt, onClear }: { endsAt: number; onClear: () => void }) {
@@ -46,6 +58,7 @@ function RestTimerCard({ endsAt, onClear }: { endsAt: number; onClear: () => voi
         </div>
         <button
           onClick={onClear}
+          aria-label="Skip rest"
           className="flex h-8 w-8 items-center justify-center rounded-full bg-card/60 hover:bg-card"
         >
           <X className="h-4 w-4" />
@@ -61,6 +74,7 @@ export function Workout() {
   const { data: routines } = useRoutines()
   const [starting, setStarting] = React.useState<string | null>(null)
   const [creatingEmpty, setCreatingEmpty] = React.useState(false)
+  const [startError, setStartError] = React.useState<string | null>(null)
 
   if (loading) {
     return (
@@ -75,6 +89,11 @@ export function Workout() {
       <div className="flex flex-col gap-4 pb-4">
         <ScreenHeader title="Workout" subtitle="Start a session" />
         <div className="flex flex-col gap-3 px-5">
+          {startError && (
+            <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {startError}
+            </p>
+          )}
           {routines.length > 0 && (
             <>
               <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -87,9 +106,12 @@ export function Workout() {
                       onClick={async () => {
                         if (!user) return
                         setStarting(r.id)
+                        setStartError(null)
                         try {
                           await startWorkoutFromRoutine(r.id, user.id)
                           refetch()
+                        } catch (e) {
+                          setStartError(startErrorMessage(e))
                         } finally {
                           setStarting(null)
                         }
@@ -107,7 +129,7 @@ export function Workout() {
                       {starting === r.id ? (
                         <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
                       ) : (
-                        <Button size="sm" tabIndex={-1}>Start</Button>
+                        <span className={buttonVariants({ size: "sm" })}>Start</span>
                       )}
                     </button>
                   </Card>
@@ -127,9 +149,12 @@ export function Workout() {
             onClick={async () => {
               if (!user) return
               setCreatingEmpty(true)
+              setStartError(null)
               try {
                 await startEmptyWorkout(user.id)
                 refetch()
+              } catch (e) {
+                setStartError(startErrorMessage(e))
               } finally {
                 setCreatingEmpty(false)
               }
@@ -150,6 +175,10 @@ export function Workout() {
   }
 
   return <ActiveSession workout={active} onFinished={() => setActive(null)} />
+}
+
+function startErrorMessage(e: unknown) {
+  return e instanceof Error ? e.message : "Couldn't start the workout. Please try again."
 }
 
 function ActiveSession({
@@ -196,6 +225,14 @@ function ActiveSession({
     setTitle(workout.title)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workout.id])
+
+  // Names, muscle and equipment are read from the live workout rather than the
+  // copy in `logs`, so a correction from the server or a rename shows up
+  // mid-session. Sets deliberately aren't: `logs` is their source of truth.
+  const exerciseByLog = React.useMemo(
+    () => new Map(workout.exercises.map((e) => [e.id, e.exercise])),
+    [workout.exercises],
+  )
 
   const logIdsKey = React.useMemo(() => logs.map((l) => l.id).join("|"), [logs])
   React.useEffect(() => {
@@ -405,28 +442,35 @@ function ActiveSession({
         subtitle="Active session"
         title={title}
         right={
-          <button
-            onClick={() => setShowFinishMenu((v) => !v)}
-            className="relative flex h-10 w-10 items-center justify-center rounded-xl bg-secondary ring-inset-border"
-          >
-            <MoreVertical className="h-4 w-4" />
+          <div className="relative">
+            <button
+              onClick={() => setShowFinishMenu((v) => !v)}
+              aria-label="Workout options"
+              aria-expanded={showFinishMenu}
+              className="flex h-10 w-10 items-center justify-center rounded-xl bg-secondary ring-inset-border"
+            >
+              <MoreVertical className="h-4 w-4" />
+            </button>
             {showFinishMenu && (
+              <>
+              <div className="fixed inset-0 z-10" onClick={() => setShowFinishMenu(false)} />
               <div className="absolute right-0 top-12 z-20 w-44 rounded-xl bg-card p-1 text-left text-sm shadow-card ring-inset-border">
                 <button
-                  onClick={(e) => { e.stopPropagation(); setRenameOpen(true); setShowFinishMenu(false) }}
+                  onClick={() => { setRenameOpen(true); setShowFinishMenu(false) }}
                   className="flex w-full items-center gap-2 rounded-lg px-3 py-2 hover:bg-secondary/60"
                 >
                   <Pencil className="h-3.5 w-3.5" /> Rename
                 </button>
                 <button
-                  onClick={(e) => { e.stopPropagation(); handleDiscard(); setShowFinishMenu(false) }}
+                  onClick={handleDiscard}
                   className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-destructive hover:bg-destructive/10"
                 >
                   <Trash2 className="h-3.5 w-3.5" /> Discard workout
                 </button>
               </div>
+              </>
             )}
-          </button>
+          </div>
         }
       />
 
@@ -441,6 +485,7 @@ function ActiveSession({
           <div className="px-4 pb-3">
             <Progress value={progress} />
           </div>
+          <AutoCloseHint startedAt={workout.date} />
         </Card>
       </div>
 
@@ -457,6 +502,7 @@ function ActiveSession({
           </Card>
         ) : logs.map((log, idx) => {
           const isCollapsed = session.collapsed[log.id]
+          const exercise = exerciseByLog.get(log.id) ?? log.exercise
           const exCompleted = log.sets.filter((s) => s.done).length
           return (
             <Card key={log.id} className="p-0 overflow-hidden">
@@ -469,15 +515,16 @@ function ActiveSession({
                     {idx + 1}
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="truncate font-semibold">{log.exercise.name}</p>
+                    <p className="truncate font-semibold">{exercise.name}</p>
                     <p className="truncate text-xs text-muted-foreground">
-                      {log.exercise.muscle} · {log.exercise.equipment} · {exCompleted}/{log.sets.length}
+                      {exercise.muscle} · {exercise.equipment} · {exCompleted}/{log.sets.length}
                     </p>
                   </div>
                   {isCollapsed ? <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" /> : <ChevronUp className="h-4 w-4 shrink-0 text-muted-foreground" />}
                 </button>
                 <button
                   onClick={() => handleRemoveExercise(log.id)}
+                  aria-label={`Remove ${exercise.name}`}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -501,7 +548,7 @@ function ActiveSession({
                         index={i + 1}
                         set={set}
                         exId={log.id}
-                        exerciseName={log.exercise.name}
+                        exerciseName={exercise.name}
                         onToggle={handleToggle}
                         onEdit={handleEditSet}
                         onDelete={handleDeleteSet}
@@ -614,12 +661,6 @@ function ActiveSession({
   )
 }
 
-function fmtElapsed(seconds: number) {
-  const m = Math.floor(seconds / 60)
-  const s = seconds % 60
-  return `${m}:${String(s).padStart(2, "0")}`
-}
-
 type SetRowProps = {
   index: number
   set: SetEntry
@@ -671,6 +712,8 @@ const SetRow = React.memo(function SetRow({
       </button>
       <button
         onClick={() => onToggle(exId, set.id, exerciseName)}
+        aria-label={set.done ? `Mark set ${index} not done` : `Mark set ${index} done`}
+        aria-pressed={set.done}
         className={cn(
           "flex h-8 w-8 items-center justify-center rounded-lg transition-all",
           set.done

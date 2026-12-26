@@ -59,6 +59,7 @@ Launch it from your home screen from then on. To update, pull up *Profile → Ch
 | **Routines** | Build reusable routines with target sets and reps per exercise, drag to reorder, and schedule them to weekdays. |
 | **Active sessions** | Log weight, reps and rest per set; add or delete sets and exercises mid-workout; collapse finished exercises. |
 | **Rest timer** | Per-set countdown that keeps running in the background, with a two-note chime and haptic buzz on completion. |
+| **Auto-close** | A session left open past 2 hours is saved to History automatically, stamped as ending at the 2-hour mark. |
 | **Quick start** | Start from a routine or spin up an empty session and add exercises as you go. |
 | **Exercise library** | Search a seeded catalogue by muscle group and equipment, add your own, or rename any of them. |
 
@@ -189,6 +190,7 @@ npm run dev      # dev server on http://localhost:5173 (exposed on your LAN via 
 npm run build    # type-check with tsc -b, then build to dist/
 npm run preview  # serve the production build locally
 npm run lint     # eslint
+npm test         # vitest, against an in-memory fake backend
 npm run icons    # regenerate PWA icons from the source SVG
 ```
 

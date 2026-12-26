@@ -128,6 +128,17 @@ function isNetworkError(e: unknown): boolean {
   return false
 }
 
+// A replayed insert can find its own row already there: the first attempt
+// reached the server but the connection dropped before the reply, or before
+// the next insert in the same entry. Row ids are generated on this device, so
+// a primary-key clash can only be that earlier attempt — carry on to whatever
+// is left instead of failing (and eventually dropping) the whole entry.
+function throwUnlessReplayed(error: { code?: string; message: string } | null) {
+  if (!error) return
+  if (error.code === "23505" && /_pkey"/.test(error.message)) return
+  throw error
+}
+
 // --------------------------------------------------------------------------
 // Mutation executors — one per kind. These are intentionally read-free; any
 // data that needs to be looked up must be baked into the payload at enqueue
@@ -169,14 +180,17 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         rest_seconds: payload.rest,
         done: false,
       })
-      if (error) throw error
+      throwUnlessReplayed(error)
       return
     }
     case "finishWorkout": {
-      const { error } = await supabase
+      let query = supabase
         .from("workouts")
         .update({ ended_at: payload.endedAt, duration_min: payload.durationMin })
         .eq("id", payload.workoutId)
+      // Auto-close must never overwrite a real finish made on another device.
+      if (payload.onlyIfOpen) query = query.is("ended_at", null)
+      const { error } = await query
       if (error) throw error
       return
     }
@@ -205,7 +219,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
           exercise_id: payload.exerciseId,
           position: payload.position,
         })
-      if (weErr) throw weErr
+      throwUnlessReplayed(weErr)
       const { error: sErr } = await supabase.from("sets").insert({
         id: payload.initialSetId,
         workout_exercise_id: payload.workoutExerciseId,
@@ -215,7 +229,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         rest_seconds: payload.initialRest,
         done: false,
       })
-      if (sErr) throw sErr
+      throwUnlessReplayed(sErr)
       return
     }
     case "removeExerciseFromWorkout": {
@@ -244,7 +258,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         muscle: payload.muscle,
         equipment: payload.equipment,
       })
-      if (error) throw error
+      throwUnlessReplayed(error)
       return
     }
     case "deleteExercise": {
@@ -286,7 +300,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         color: payload.color,
         position: payload.position,
       })
-      if (rErr) throw rErr
+      throwUnlessReplayed(rErr)
       if (payload.exercises.length > 0) {
         const { error: reErr } = await supabase
           .from("routine_exercises")
@@ -341,7 +355,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         title: payload.title,
         started_at: payload.startedAt,
       })
-      if (error) throw error
+      throwUnlessReplayed(error)
       return
     }
     case "startWorkoutFromRoutine": {
@@ -352,7 +366,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         title: payload.title,
         started_at: payload.startedAt,
       })
-      if (wErr) throw wErr
+      throwUnlessReplayed(wErr)
       type WeRow = {
         workoutExerciseId: string
         exerciseId: string
@@ -369,7 +383,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
             position: we.position,
           })),
         )
-        if (weErr) throw weErr
+        throwUnlessReplayed(weErr)
         const setRows = weRows.flatMap((we) =>
           we.sets.map((s) => ({
             id: s.id,
@@ -383,7 +397,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         )
         if (setRows.length > 0) {
           const { error: sErr } = await supabase.from("sets").insert(setRows)
-          if (sErr) throw sErr
+          throwUnlessReplayed(sErr)
         }
       }
       return

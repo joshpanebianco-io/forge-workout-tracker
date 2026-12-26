@@ -1,11 +1,13 @@
-import { lazy, Suspense, useState } from "react"
+import { lazy, Suspense, useEffect, useState } from "react"
 import { Loader2 } from "lucide-react"
 import { AppShell } from "@/components/AppShell"
 import { RotatePrompt } from "@/components/RotatePrompt"
+import { SessionAutoClose } from "@/components/SessionAutoClose"
 import type { Tab } from "@/components/BottomNav"
 import { Home } from "@/screens/Home"
 import { Workout } from "@/screens/Workout"
 import { useAuth } from "@/lib/auth"
+import { ensureExercisesCached } from "@/lib/api"
 import { SwUpdateProvider } from "@/lib/sw-update"
 
 // Code-split everything except the two screens you land on first
@@ -35,6 +37,11 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("home")
   const [statsInitTab, setStatsInitTab] = useState<string | null>(null)
   const { session, loading } = useAuth()
+  const userId = session?.user.id
+
+  useEffect(() => {
+    if (userId) ensureExercisesCached(userId).catch(() => { /* retried next launch */ })
+  }, [userId])
 
   const navigate = (next: Tab, opts?: { statsTab?: string }) => {
     setTab(next)
@@ -58,6 +65,7 @@ export default function App() {
         </Suspense>
       ) : (
         <AppShell active={tab} onChange={(t) => navigate(t)}>
+          <SessionAutoClose />
           {tab === "home" && <Home onNavigate={navigate} />}
           {tab === "workout" && <Workout />}
           {tab === "history" && (

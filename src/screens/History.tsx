@@ -3,9 +3,9 @@ import { Clock, Dumbbell, Flame, Trophy, ChevronRight, ChevronLeft, Loader2, Cal
 import { ScreenHeader } from "@/components/ScreenHeader"
 import { Card } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
-import { useWeeklyWorkouts, useStats, useHistoryStats } from "@/lib/api"
+import { useWeeklyWorkouts, useStats, useHistoryStats, usePersonalRecords } from "@/lib/api"
 import {
-  addDays, isSameDay, relativeDay, startOfWeek, formatWeekRange, weekLabel, formatTime, cn,
+  addDays, isSameDay, relativeDay, startOfWeek, formatWeekRange, weekLabel, formatTime, prExerciseIds, cn,
 } from "@/lib/utils"
 import { WorkoutDetailSheet } from "@/components/WorkoutDetailSheet"
 import { DatePickerSheet } from "@/components/DatePickerSheet"
@@ -20,10 +20,14 @@ export function History() {
   const { data: weekWorkouts, loading, refetch: refetchWeek } = useWeeklyWorkouts(weekStart)
   const { data: stats, refetch: refetchStats } = useStats()
   const { data: history, refetch: refetchHistory } = useHistoryStats()
+  const { data: prs, refetch: refetchPrs } = usePersonalRecords()
   const [openId, setOpenId] = React.useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = React.useState(false)
 
-  const completedThisWeek = weekWorkouts.filter((w) => w.durationMin > 0)
+  const completedThisWeek = React.useMemo(
+    () => weekWorkouts.filter((w) => w.durationMin > 0),
+    [weekWorkouts],
+  )
   const summary = React.useMemo(() => {
     let sessions = 0
     let minutes = 0
@@ -31,14 +35,10 @@ export function History() {
     for (const w of completedThisWeek) {
       sessions++
       minutes += w.durationMin
-      for (const ex of w.exercises) {
-        for (const s of ex.sets) {
-          if (s.isPR) prCount++
-        }
-      }
+      prCount += prExerciseIds(prs, w.date).size
     }
     return { sessions, minutes, prCount }
-  }, [completedThisWeek])
+  }, [completedThisWeek, prs])
 
   const dayDots = React.useMemo(() => {
     return Array.from({ length: 7 }, (_, i) => {
@@ -164,9 +164,7 @@ export function History() {
       ) : (
         <div className="flex flex-col gap-2.5 px-5 pb-2">
           {completedThisWeek.map((w) => {
-            const prCount = w.exercises.reduce(
-              (n, e) => n + e.sets.filter((s) => s.isPR).length, 0
-            )
+            const prCount = prExerciseIds(prs, w.date).size
             const setCount = w.exercises.reduce(
               (n, e) => n + e.sets.filter((s) => s.done).length, 0
             )
@@ -226,7 +224,7 @@ export function History() {
         <WorkoutDetailSheet
           workoutId={openId}
           onOpenChange={(o) => !o && setOpenId(null)}
-          onDeleted={() => { refetchWeek(); refetchStats(); refetchHistory() }}
+          onDeleted={() => { refetchWeek(); refetchStats(); refetchHistory(); refetchPrs() }}
           onChanged={() => { refetchWeek(); refetchStats() }}
         />
       )}

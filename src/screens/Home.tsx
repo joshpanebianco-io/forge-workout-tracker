@@ -13,6 +13,7 @@ import { useTick } from "@/lib/session"
 import { WeekStatsGrid } from "@/components/WeekStatsGrid"
 import type { Tab } from "@/components/BottomNav"
 import type { Routine } from "@/lib/types"
+import { fmtElapsed, plural } from "@/lib/utils"
 
 // Routine sheets pull in @dnd-kit/* (~50KB gzip). Lazy + conditional-render
 // so the dnd code only loads when a user actually opens a routine, and the
@@ -29,10 +30,7 @@ const RoutineListSheet = React.lazy(() =>
 // the document is hidden.
 function LiveDuration({ startedAt }: { startedAt: number }) {
   const now = useTick(1000)
-  const elapsed = Math.max(0, Math.floor((now - startedAt) / 1000))
-  const m = Math.floor(elapsed / 60)
-  const s = elapsed % 60
-  return <>{m}:{String(s).padStart(2, "0")}</>
+  return <>{fmtElapsed(Math.max(0, Math.floor((now - startedAt) / 1000)))}</>
 }
 
 export function Home({
@@ -85,10 +83,12 @@ export function Home({
               </div>
               <div className="mt-1 flex items-baseline gap-1.5">
                 <span className="num text-[44px] font-bold leading-none">{stats.streak}</span>
-                <span className="text-sm text-blue-100">weeks</span>
+                <span className="text-sm text-blue-100">{stats.streak === 1 ? "week" : "weeks"}</span>
               </div>
               <p className="mt-1 text-xs text-blue-100/90">
-                {stats.streak === 0 ? "Start your first workout." : "Keep it up."}
+                {stats.streak > 0
+                  ? stats.thisWeek.workouts > 0 ? "Keep it up." : "Train this week to keep it going."
+                  : stats.totalWorkouts > 0 ? "Train this week to start a new one." : "Start your first workout."}
               </p>
             </div>
             <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white/20 ring-1 ring-white/30">
@@ -118,7 +118,7 @@ export function Home({
                       {todayWorkout.title}
                     </p>
                     <h3 className="mt-1 font-display text-xl font-bold">
-                      {todayWorkout.exercises.length} exercises · {totalSets} sets
+                      {plural(todayWorkout.exercises.length, "exercise")} · {plural(totalSets, "set")}
                     </h3>
                   </div>
                   <Button size="sm" onClick={() => onNavigate("workout")}>
@@ -127,7 +127,7 @@ export function Home({
                 </div>
                 <div className="mt-4 flex items-center justify-between text-xs">
                   <span className="text-muted-foreground">
-                    {completedSets} of {totalSets} sets · <span className="num"><LiveDuration startedAt={new Date(todayWorkout.date).getTime()} /></span>
+                    {completedSets} of {plural(totalSets, "set")} · <span className="num"><LiveDuration startedAt={new Date(todayWorkout.date).getTime()} /></span>
                   </span>
                   <span className="num font-semibold text-foreground">{progress}%</span>
                 </div>

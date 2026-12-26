@@ -18,6 +18,17 @@ export function fmtMinutes(min: number) {
   return r === 0 ? `${h}h` : `${h}h ${r}m`
 }
 
+export function plural(n: number, noun: string) {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`
+}
+
+export function fmtElapsed(seconds: number) {
+  const h = Math.floor(seconds / 3600)
+  const m = Math.floor((seconds % 3600) / 60)
+  const s = String(seconds % 60).padStart(2, "0")
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`
+}
+
 export function formatDate(d: Date | string) {
   const date = typeof d === "string" ? new Date(d) : d
   return date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })
@@ -106,6 +117,30 @@ export function addMonths(d: Date, n: number) {
   const date = new Date(d)
   date.setMonth(date.getMonth() + n)
   return date
+}
+
+// Consecutive weeks with at least one workout. A week that hasn't had one yet
+// doesn't break the streak until it's over — otherwise it reads 0 every Monday.
+export function weekStreak(workoutDates: string[], now = new Date()) {
+  const trained = new Set(workoutDates.map((d) => localDayKey(startOfWeek(new Date(d)))))
+  let cursor = startOfWeek(now)
+  if (!trained.has(localDayKey(cursor))) cursor = addDays(cursor, -7)
+  let streak = 0
+  while (trained.has(localDayKey(cursor))) {
+    streak++
+    cursor = addDays(cursor, -7)
+  }
+  return streak
+}
+
+// Exercises whose current record was set in the given workout. A record is
+// dated by the start time of the workout it came from.
+export function prExerciseIds(
+  prs: { exerciseId: string; date: string }[],
+  workoutDate: string,
+): Set<string> {
+  const at = new Date(workoutDate).getTime()
+  return new Set(prs.filter((p) => new Date(p.date).getTime() === at).map((p) => p.exerciseId))
 }
 
 export function weekLabel(start: Date, now = new Date()) {

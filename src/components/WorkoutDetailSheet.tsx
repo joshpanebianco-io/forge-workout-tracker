@@ -4,9 +4,9 @@ import { Sheet } from "@/components/ui/sheet"
 import { Card } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
-import { useWorkout, discardWorkout } from "@/lib/api"
+import { useWorkout, usePersonalRecords, discardWorkout } from "@/lib/api"
 import { WorkoutTitleEditSheet } from "@/components/WorkoutTitleEditSheet"
-import { relativeDay, formatTime } from "@/lib/utils"
+import { relativeDay, formatTime, prExerciseIds } from "@/lib/utils"
 import type { RoutineInitialDraft } from "@/components/RoutineSheet"
 
 // @dnd-kit (~50KB gzip) only loads if the user actually opens "Save as routine".
@@ -23,6 +23,8 @@ export function WorkoutDetailSheet({
   onChanged?: () => void
 }) {
   const { data: w, loading, refetch } = useWorkout(workoutId)
+  const { data: prs } = usePersonalRecords()
+  const prIds = React.useMemo(() => prExerciseIds(prs, w?.date ?? ""), [prs, w?.date])
   const open = workoutId !== null
   const [confirmOpen, setConfirmOpen] = React.useState(false)
   const [deleting, setDeleting] = React.useState(false)
@@ -132,7 +134,7 @@ export function WorkoutDetailSheet({
                         {log.exercise.muscle} · {completedSets}/{log.sets.length} sets
                       </p>
                     </div>
-                    {log.sets.some((s) => s.isPR) && (
+                    {prIds.has(log.exercise.id) && (
                       <Badge variant="warning"><Trophy className="h-2.5 w-2.5" />PR</Badge>
                     )}
                   </div>
