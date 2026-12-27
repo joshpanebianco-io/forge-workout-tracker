@@ -49,9 +49,14 @@ export function targetsFrom(logs: ExerciseLog[]) {
   })
 }
 
+const isRepRange = (reps: string) => /^\d+(\s*[–-]\s*\d+)?$/.test(reps.trim())
+
+export function fmtSets(sets: number, reps: string) {
+  return `${sets} × ${isRepRange(reps) ? reps.replace(/\s*[–-]\s*/, "–").trim() : reps}`
+}
+
 export function fmtTarget(sets: number, reps: string) {
-  const plain = /^\d+(\s*[–-]\s*\d+)?$/.test(reps.trim())
-  return `${sets} × ${plain ? `${reps.replace(/\s*-\s*/, "–").trim()} reps` : reps}`
+  return fmtSets(sets, reps) + (isRepRange(reps) ? " reps" : "")
 }
 
 export type WorkoutSummary = {

@@ -10,6 +10,7 @@ import {
   useStats, useProfile, useRoutines, useActiveWorkout, usePersonalRecords,
 } from "@/lib/api"
 import { useTick } from "@/lib/session"
+import { RoutinePreviewSheet } from "@/components/RoutinePreviewSheet"
 import { WeekStatsGrid } from "@/components/WeekStatsGrid"
 import type { NavigateOptions, Tab } from "@/components/BottomNav"
 import type { Routine } from "@/lib/types"
@@ -48,6 +49,8 @@ export function Home({
     open: false, routine: null,
   })
   const [routineListOpen, setRoutineListOpen] = React.useState(false)
+  const [previewId, setPreviewId] = React.useState<string | null>(null)
+  const preview = routines.find((r) => r.id === previewId)
 
   const completedSets = todayWorkout?.exercises.reduce(
     (acc, e) => acc + e.sets.filter((s) => s.done).length, 0
@@ -156,10 +159,22 @@ export function Home({
         </div>
         <div className="grid grid-cols-2 gap-3">
           {routines.map((r) => (
-            <Card key={r.id} className="flex flex-col overflow-hidden p-0">
+            <Card key={r.id} className="relative flex flex-col overflow-hidden p-0">
               <div className={`h-1.5 w-full bg-gradient-to-r ${r.color}`} />
               <div className="flex flex-1 flex-col p-4 pb-3">
-                <h3 className="font-display text-base font-bold leading-tight line-clamp-1">{r.name}</h3>
+                <div className="flex items-center justify-between gap-1">
+                  <h3 className="min-w-0 font-display text-base font-bold leading-tight">
+                    {/* The ::after makes the whole card open the preview. */}
+                    <button
+                      onClick={() => setPreviewId(r.id)}
+                      aria-haspopup="dialog"
+                      className="line-clamp-1 text-left after:absolute after:inset-0 after:rounded-2xl after:content-[''] focus:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring active:after:bg-foreground/5"
+                    >
+                      {r.name}
+                    </button>
+                  </h3>
+                  <ChevronRight className="-mr-1 h-4 w-4 shrink-0 text-muted-foreground" />
+                </div>
                 <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
                   {r.description || plural(r.exercises.length, "exercise")}
                 </p>
@@ -169,7 +184,7 @@ export function Home({
                 <div className="-mr-1.5 mt-auto flex items-center justify-between pt-2.5">
                   <Button
                     size="pill"
-                    className="relative px-4 after:absolute after:-inset-1.5 after:content-['']"
+                    className="relative z-10 px-4 after:absolute after:-inset-1.5 after:content-['']"
                     aria-label={`Start ${r.name}`}
                     disabled={!!todayWorkout}
                     onClick={() => onNavigate("workout", { startRoutineId: r.id })}
@@ -179,7 +194,7 @@ export function Home({
                   <button
                     onClick={() => setRoutineSheet({ open: true, routine: r })}
                     aria-label={`Edit ${r.name}`}
-                    className="flex h-10 w-10 items-center justify-center rounded-xl text-muted-foreground hover:bg-secondary"
+                    className="relative z-10 flex h-10 w-10 items-center justify-center rounded-xl text-muted-foreground hover:bg-secondary"
                   >
                     <Pencil className="h-4 w-4" />
                   </button>
@@ -243,6 +258,15 @@ export function Home({
           </div>
         )}
       </div>
+
+      {preview && (
+        <RoutinePreviewSheet
+          routine={preview}
+          workoutOpen={!!todayWorkout}
+          onStart={() => onNavigate("workout", { startRoutineId: preview.id })}
+          onClose={() => setPreviewId(null)}
+        />
+      )}
 
       {routineSheet.open && (
         <React.Suspense fallback={null}>

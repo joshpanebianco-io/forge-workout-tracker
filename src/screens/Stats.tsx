@@ -131,6 +131,7 @@ function OverviewTab({
 }) {
   const [period, setPeriod] = React.useState<TrendsPeriod>("1W")
   const [muscleView, setMuscleView] = React.useState<"bars" | "pie">("bars")
+  const [allPRs, setAllPRs] = React.useState(false)
   const { data, loading } = useTrends(period)
   const isWeek = period === "1W"
   const weeksInPeriod = data.summary.weeksInPeriod || 1
@@ -143,7 +144,7 @@ function OverviewTab({
           <PeriodChip
             key={p.value}
             active={period === p.value}
-            onClick={() => setPeriod(p.value)}
+            onClick={() => { setPeriod(p.value); setAllPRs(false) }}
           >
             {p.label}
           </PeriodChip>
@@ -275,7 +276,7 @@ function OverviewTab({
                 </p>
               </div>
               <div className="divide-y divide-border">
-                {data.prs.slice(0, 8).map((pr, idx) => (
+                {data.prs.slice(0, allPRs ? undefined : 8).map((pr, idx) => (
                   <div key={`${pr.exerciseId}-${pr.date}-${idx}`} className="flex items-center gap-3 px-4 py-3">
                     <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-amber-100 ring-1 ring-amber-200">
                       <Trophy className="h-4 w-4 text-amber-600" />
@@ -297,10 +298,13 @@ function OverviewTab({
                     </div>
                   </div>
                 ))}
-                {data.prs.length > 8 && (
-                  <p className="px-4 py-2 text-center text-[11px] text-muted-foreground">
-                    +{data.prs.length - 8} more in PRs tab
-                  </p>
+                {data.prs.length > 8 && !allPRs && (
+                  <button
+                    onClick={() => setAllPRs(true)}
+                    className="w-full py-3 text-center text-xs font-semibold text-primary"
+                  >
+                    Show all {data.prs.length}
+                  </button>
                 )}
               </div>
             </Card>

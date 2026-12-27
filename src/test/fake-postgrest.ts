@@ -27,7 +27,12 @@ const RELATIONS: Record<string, Record<string, { table: string; many: boolean; l
   personal_records: {
     exercises: { table: "exercises", many: false, local: "exercise_id", foreign: "id" },
   },
+  pr_history: {
+    exercises: { table: "exercises", many: false, local: "exercise_id", foreign: "id" },
+  },
 }
+
+const VIEWS = ["personal_records", "pr_history"]
 
 const CASCADES: Record<string, { table: string; column: string }[]> = {
   workouts: [{ table: "workout_exercises", column: "workout_id" }],
@@ -127,24 +132,29 @@ export class FakePostgrest {
   }
 
   private rows(table: string): Row[] {
-    if (table !== "personal_records") return this.tables[table]
-    const best = new Map<string, Row>()
-    for (const s of this.tables.sets) {
+    if (!VIEWS.includes(table)) return this.tables[table]
+    const lifts = this.tables.sets.flatMap((s) => {
       const we = this.tables.workout_exercises.find((x) => x.id === s.workout_exercise_id)
       const w = we && this.tables.workouts.find((x) => x.id === we.workout_id)
       const kg = Number(s.weight_kg)
       const reps = Number(s.reps)
-      if (!we || !w || !s.done || reps <= 0 || kg <= 0) continue
+      if (!we || !w || !s.done || reps <= 0 || kg <= 0) return []
       const est = reps <= 1 ? kg : reps <= 10 ? (kg * 36) / (37 - reps) : kg * (1 + reps / 30)
-      const cur = best.get(String(we.exercise_id))
-      const lead = cur ? est - Number(cur.estimated_1rm) : 1
-      if (lead < 0 || (lead === 0 && String(w.started_at) >= String(cur!.achieved_at))) continue
-      best.set(String(we.exercise_id), {
+      return [{
         user_id: w.user_id, exercise_id: we.exercise_id, weight_kg: kg, reps,
         estimated_1rm: est, achieved_at: w.started_at,
-      })
-    }
-    return [...best.values()]
+      }]
+    })
+    // Oldest first, and each workout's best lift first, so a lift is a record
+    // exactly when it beats everything before it.
+    lifts.sort((x, y) => String(x.achieved_at).localeCompare(String(y.achieved_at)) || y.estimated_1rm - x.estimated_1rm)
+    const best = new Map<unknown, Row>()
+    const history = lifts.filter((lift) => {
+      if (lift.estimated_1rm <= Number(best.get(lift.exercise_id)?.estimated_1rm ?? 0)) return false
+      best.set(lift.exercise_id, lift)
+      return true
+    })
+    return table === "pr_history" ? history : [...best.values()]
   }
 
   // `params` holds filters addressed to embedded tables ("sets.done",
@@ -214,7 +224,7 @@ export class FakePostgrest {
         .concat(p.p_exercises.map((e: Row) => ({ id: crypto.randomUUID(), routine_id: routine.id, ...e })))
       return json(204, null)
     }
-    if (table !== "personal_records" && !this.tables[table]) return json(404, { message: `unknown table ${table}` })
+    if (!VIEWS.includes(table) && !this.tables[table]) return json(404, { message: `unknown table ${table}` })
 
     const params = [...url.searchParams].filter(([k]) => !["select", "order", "limit", "offset", "columns", "on_conflict"].includes(k))
     const filtered = this.rows(table).filter((r) => params.every(([k, v]) => k.includes(".") || matches(r[k], v)))

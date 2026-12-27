@@ -317,6 +317,25 @@ export type Database = {
           },
         ]
       }
+      pr_history: {
+        Row: {
+          achieved_at: string | null
+          estimated_1rm: number | null
+          exercise_id: string | null
+          reps: number | null
+          user_id: string | null
+          weight_kg: number | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "workout_exercises_exercise_id_fkey"
+            columns: ["exercise_id"]
+            isOneToOne: false
+            referencedRelation: "exercises"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
     }
     Functions: {
       update_routine_with_exercises: {

@@ -750,7 +750,7 @@ export function useStats() {
           .gte("started_at", lastWeekStart.toISOString())
           .not("ended_at", "is", null),
         supabase
-          .from("personal_records")
+          .from("pr_history")
           .select("achieved_at")
           .gte("achieved_at", lastWeekStart.toISOString()),
         supabase
@@ -1141,7 +1141,7 @@ export function useTrends(period: TrendsPeriod) {
     const [
       firstWorkout,
       workouts,
-      { data: prData, error: pErr },
+      prData,
       overrides,
     ] = await Promise.all([
       firstWorkoutDate,
@@ -1160,14 +1160,17 @@ export function useTrends(period: TrendsPeriod) {
           .order("started_at", { ascending: true })
           .range(from, to),
       ),
-      supabase
-        .from("personal_records")
-        .select("exercise_id, weight_kg, reps, estimated_1rm, achieved_at, exercises(name)")
-        .gte("achieved_at", startDate.toISOString())
-        .order("achieved_at", { ascending: false }),
+      fetchAllRows((from, to) =>
+        supabase
+          .from("pr_history")
+          .select("exercise_id, weight_kg, reps, estimated_1rm, achieved_at, exercises(name)", { count: "exact" })
+          .gte("achieved_at", startDate.toISOString())
+          .order("achieved_at", { ascending: false })
+          .order("exercise_id")
+          .range(from, to),
+      ),
       getOverridesMap(user.id),
     ])
-    if (pErr) throw pErr
 
     const byMuscle = new Map<MuscleGroup, number>()
     let totalSets = 0
@@ -1295,7 +1298,7 @@ export function useTrends(period: TrendsPeriod) {
 
     const topMuscles = muscleAvg.slice(0, 6).map((m) => m.muscle)
 
-    const prs: PR[] = (prData ?? []).map((r: any) => ({
+    const prs: PR[] = prData.map((r: any) => ({
       exerciseId: r.exercise_id,
       exerciseName: overrides.get(r.exercise_id) ?? r.exercises?.name ?? "",
       weight: Number(r.weight_kg),
