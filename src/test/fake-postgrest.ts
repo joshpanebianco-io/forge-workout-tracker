@@ -137,7 +137,8 @@ export class FakePostgrest {
       if (!we || !w || !s.done || reps <= 0 || kg <= 0) continue
       const est = reps <= 1 ? kg : reps <= 10 ? (kg * 36) / (37 - reps) : kg * (1 + reps / 30)
       const cur = best.get(String(we.exercise_id))
-      if (cur && Number(cur.estimated_1rm) >= est) continue
+      const lead = cur ? est - Number(cur.estimated_1rm) : 1
+      if (lead < 0 || (lead === 0 && String(w.started_at) >= String(cur!.achieved_at))) continue
       best.set(String(we.exercise_id), {
         user_id: w.user_id, exercise_id: we.exercise_id, weight_kg: kg, reps,
         estimated_1rm: est, achieved_at: w.started_at,
