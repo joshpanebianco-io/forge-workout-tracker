@@ -15,6 +15,19 @@ export const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDi
 )
 Card.displayName = "Card"
 
+// A button that covers the whole of its `relative` card. Anything else in the
+// card that can be tapped needs `relative z-10` to sit above it.
+export const CardButton = ({ className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => (
+  <button
+    className={cn(
+      "text-left after:absolute after:inset-0 after:rounded-2xl after:content-[''] active:after:bg-foreground/5",
+      "focus:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring",
+      className
+    )}
+    {...props}
+  />
+)
+
 export const CardHeader = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
   <div className={cn("flex flex-col gap-1.5 p-4", className)} {...props} />
 )

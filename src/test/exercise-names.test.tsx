@@ -35,7 +35,7 @@ beforeEach(async () => {
 afterEach(() => observer.disconnect())
 
 async function startPushDay() {
-  await userEvent.click(await screen.findByText("Push Day"))
+  await userEvent.click(await screen.findByRole("button", { name: "Start Push Day" }))
   await screen.findByText("Finish workout")
 }
 

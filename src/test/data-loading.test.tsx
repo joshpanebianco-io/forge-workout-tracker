@@ -68,7 +68,7 @@ describe("switching tabs", () => {
   it("loads again straight away after a workout is logged", async () => {
     const backend = await tour()
     await openTab("Workout", "Pick a routine")
-    await userEvent.click(screen.getByText("Push Day"))
+    await userEvent.click(screen.getByRole("button", { name: "Start Push Day" }))
     await userEvent.click(await screen.findByText("Finish workout"))
     await userEvent.click(screen.getByText("Finish"))
     await screen.findByText("Workout saved")

@@ -1,11 +1,11 @@
 import * as React from "react"
 import {
   Check, Plus, Timer, Trophy, Flame, ChevronDown, ChevronUp, Loader2, MoreVertical, Trash2,
-  Pencil, ArrowUpDown,
+  Pencil, ArrowUpDown, ChevronRight,
 } from "lucide-react"
 import { ScreenHeader } from "@/components/ScreenHeader"
-import { Card } from "@/components/ui/card"
-import { Button, buttonVariants } from "@/components/ui/button"
+import { Card, CardButton } from "@/components/ui/card"
+import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import {
   useActiveWorkout, useRoutines, useExerciseHistory, toggleSetDone, addSet, insertSet,
@@ -19,6 +19,7 @@ import { useAuth } from "@/lib/auth"
 import { ExercisePickerSheet } from "@/components/ExercisePickerSheet"
 import { SetEditorSheet } from "@/components/SetEditorSheet"
 import { ReorderSheet } from "@/components/ReorderSheet"
+import { RoutinePreviewSheet } from "@/components/RoutinePreviewSheet"
 import { FinishSummary } from "@/components/FinishSummary"
 import { WorkoutTitleEditSheet } from "@/components/WorkoutTitleEditSheet"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
@@ -26,7 +27,7 @@ import type { NavigateOptions, Tab } from "@/components/BottomNav"
 import type { Exercise, ExerciseLog, Routine, SetEntry, Workout as WorkoutType } from "@/lib/types"
 import { beats, fmtLift, fmtTarget, summarise, type ExerciseHistory, type WorkoutSummary } from "@/lib/lifts"
 import { dismissUndo, offerUndo } from "@/lib/undo"
-import { cn, errorMessage, fmtElapsed } from "@/lib/utils"
+import { cn, errorMessage, fmtElapsed, plural } from "@/lib/utils"
 import { useWorkoutSession, useTick, RestDefaults } from "@/lib/session"
 import { CLOSE_WARNING_MIN, sessionDeadline } from "@/lib/session-limit"
 
@@ -55,7 +56,9 @@ export function Workout({ startRoutineId = null, onNavigate }: {
   const { user } = useAuth()
   const userId = user?.id
   const { data: active, loading, refetch, setData: setActive } = useActiveWorkout()
-  const { data: routines } = useRoutines()
+  const { data: routines, refetch: refetchRoutines } = useRoutines()
+  const [previewId, setPreviewId] = React.useState<string | null>(null)
+  const closePreview = React.useCallback(() => setPreviewId(null), [])
   const [starting, setStarting] = React.useState(startRoutineId)
   const [startError, setStartError] = React.useState<string | null>(null)
   const [summary, setSummary] = React.useState<WorkoutSummary | null>(null)
@@ -128,6 +131,10 @@ export function Workout({ startRoutineId = null, onNavigate }: {
     )
   }
 
+  const startRoutine = (id: string) => {
+    if (userId) start(id, () => startWorkoutFromRoutine(id, userId))
+  }
+
   return (
       <div className="flex flex-col gap-4 pb-4">
         <ScreenHeader title="Workout" subtitle="Start a session" />
@@ -144,25 +151,38 @@ export function Workout({ startRoutineId = null, onNavigate }: {
               </p>
               <div className="flex flex-col gap-2.5">
                 {routines.map((r) => (
-                  <Card key={r.id} className="overflow-hidden p-0">
-                    <button
-                      onClick={() => userId && start(r.id, () => startWorkoutFromRoutine(r.id, userId))}
-                      disabled={starting !== null}
-                      className="flex w-full items-center gap-3 p-4 text-left hover:bg-secondary/40 disabled:opacity-60"
-                    >
-                      <div className={`h-12 w-1.5 rounded-full bg-gradient-to-b ${r.color}`} />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate font-semibold">{r.name}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {r.exercises.length} exercises {r.schedule && `· ${r.schedule}`}
-                        </p>
-                      </div>
-                      {starting === r.id ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-                      ) : (
-                        <span className={buttonVariants({ size: "sm" })}>Start</span>
-                      )}
-                    </button>
+                  <Card
+                    key={r.id}
+                    className={cn("relative flex items-center gap-3 p-4", starting !== null && "opacity-60")}
+                  >
+                    <div className={`h-12 w-1.5 rounded-full bg-gradient-to-b ${r.color}`} />
+                    <div className="min-w-0 flex-1">
+                      <CardButton
+                        onClick={() => setPreviewId(r.id)}
+                        disabled={starting !== null}
+                        aria-haspopup="dialog"
+                        className="block w-full truncate font-semibold"
+                      >
+                        {r.name}
+                      </CardButton>
+                      <p className="text-xs text-muted-foreground">
+                        {plural(r.exercises.length, "exercise")} {r.schedule && `· ${r.schedule}`}
+                      </p>
+                    </div>
+                    <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    {starting === r.id ? (
+                      <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+                    ) : (
+                      <Button
+                        size="sm"
+                        className="relative z-10 after:absolute after:-inset-1.5 after:content-['']"
+                        aria-label={`Start ${r.name}`}
+                        disabled={starting !== null}
+                        onClick={() => startRoutine(r.id)}
+                      >
+                        Start
+                      </Button>
+                    )}
                   </Card>
                 ))}
               </div>
@@ -189,6 +209,15 @@ export function Workout({ startRoutineId = null, onNavigate }: {
             </p>
           )}
         </div>
+
+        {previewId && (
+          <RoutinePreviewSheet
+            routine={routines.find((r) => r.id === previewId)}
+            onStart={() => { closePreview(); startRoutine(previewId) }}
+            onChanged={refetchRoutines}
+            onClose={closePreview}
+          />
+        )}
       </div>
   )
 }

@@ -1,7 +1,7 @@
 import * as React from "react"
 import { Flame, ChevronRight, Trophy, Plus, Pencil } from "lucide-react"
 import { ScreenHeader } from "@/components/ScreenHeader"
-import { Card } from "@/components/ui/card"
+import { Card, CardButton } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Progress } from "@/components/ui/progress"
@@ -50,7 +50,7 @@ export function Home({
   })
   const [routineListOpen, setRoutineListOpen] = React.useState(false)
   const [previewId, setPreviewId] = React.useState<string | null>(null)
-  const preview = routines.find((r) => r.id === previewId)
+  const closePreview = React.useCallback(() => setPreviewId(null), [])
 
   const completedSets = todayWorkout?.exercises.reduce(
     (acc, e) => acc + e.sets.filter((s) => s.done).length, 0
@@ -164,14 +164,9 @@ export function Home({
               <div className="flex flex-1 flex-col p-4 pb-3">
                 <div className="flex items-center justify-between gap-1">
                   <h3 className="min-w-0 font-display text-base font-bold leading-tight">
-                    {/* The ::after makes the whole card open the preview. */}
-                    <button
-                      onClick={() => setPreviewId(r.id)}
-                      aria-haspopup="dialog"
-                      className="line-clamp-1 text-left after:absolute after:inset-0 after:rounded-2xl after:content-[''] focus:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring active:after:bg-foreground/5"
-                    >
+                    <CardButton onClick={() => setPreviewId(r.id)} aria-haspopup="dialog" className="line-clamp-1">
                       {r.name}
-                    </button>
+                    </CardButton>
                   </h3>
                   <ChevronRight className="-mr-1 h-4 w-4 shrink-0 text-muted-foreground" />
                 </div>
@@ -259,12 +254,13 @@ export function Home({
         )}
       </div>
 
-      {preview && (
+      {previewId && (
         <RoutinePreviewSheet
-          routine={preview}
+          routine={routines.find((r) => r.id === previewId)}
           workoutOpen={!!todayWorkout}
-          onStart={() => onNavigate("workout", { startRoutineId: preview.id })}
-          onClose={() => setPreviewId(null)}
+          onStart={() => onNavigate("workout", { startRoutineId: previewId })}
+          onChanged={refetchRoutines}
+          onClose={closePreview}
         />
       )}
 
@@ -285,7 +281,7 @@ export function Home({
             open={routineListOpen}
             onOpenChange={setRoutineListOpen}
             routines={routines}
-            onSelect={(r) => setRoutineSheet({ open: true, routine: r })}
+            onSelect={(r) => setPreviewId(r.id)}
             onCreate={() => setRoutineSheet({ open: true, routine: null })}
             onChanged={refetchRoutines}
           />
