@@ -267,13 +267,16 @@ export function ExercisePickerSheet({
             >
               <Pencil className="h-3.5 w-3.5" />
             </button>
-            <button
-              onClick={() => { setDeleteError(null); setConfirmDelete(e) }}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-              aria-label={`Delete ${e.name}`}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
+            {/* Built-in exercises are shared by every user, so they stay. */}
+            {e.userId && (
+              <button
+                onClick={() => { setDeleteError(null); setConfirmDelete(e) }}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                aria-label={`Delete ${e.name}`}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
           </>
         )}
       </div>
