@@ -53,7 +53,7 @@ export function History() {
   const isCurrentWeek = isSameDay(weekStart, thisWeekStart)
   const canGoForward = !isCurrentWeek
   const label = weekLabel(weekStart, today)
-  const rangeStr = formatWeekRange(weekStart)
+  const rangeStr = formatWeekRange(weekStart, today)
   const showRangeSubtitle = label !== rangeStr
 
   const goPrev = () => setWeekStart((d) => addDays(d, -7))

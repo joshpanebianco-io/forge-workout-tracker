@@ -54,6 +54,7 @@ describe("auto-close at 2 hours", () => {
     const backend = openWorkout(minutesAgo(100))
     await launch((m) => <m.App />)
     await screen.findByText("Continue")
+    await settle()
     jumpAhead(45)
     await settle()
     expect(row(backend).ended_at).toBeNull()

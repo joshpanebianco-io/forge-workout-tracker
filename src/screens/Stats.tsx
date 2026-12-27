@@ -13,12 +13,13 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import {
   usePersonalRecords, useStats,
   useTrainedExercises, useExerciseProgress, useTrends,
-  type TrainedExercise, type TrendsPeriod,
+  type TrainedExercise,
 } from "@/lib/api"
+import type { TrendsPeriod } from "@/lib/stats"
 import { ExerciseProgressPickerSheet } from "@/components/ExerciseProgressPickerSheet"
 import { WorkoutDetailSheet } from "@/components/WorkoutDetailSheet"
 import { WeekStatsGrid } from "@/components/WeekStatsGrid"
-import { relativeDay, fmtMinutes, formatTime } from "@/lib/utils"
+import { relativeDay, fmtMinutes, formatTime, shortDate } from "@/lib/utils"
 import { useTheme } from "@/lib/theme"
 import { cn } from "@/lib/utils"
 
@@ -114,11 +115,11 @@ const PERIODS: { value: TrendsPeriod; label: string }[] = [
 
 const PERIOD_PHRASE: Record<TrendsPeriod, string> = {
   "1W": "this week",
-  "1M": "last month",
+  "1M": "past month",
   "3M": "last 3 months",
   "6M": "last 6 months",
-  "YTD": "year to date",
-  "1Y": "last year",
+  "YTD": "so far this year",
+  "1Y": "past 12 months",
   "ALL": "all time",
 }
 
@@ -170,7 +171,7 @@ function OverviewTab({
             icon={<Trophy className="h-3.5 w-3.5" />}
             label={<span className="normal-case">PRs</span>}
             value={`${data.summary.prCount}`}
-            sub={`${(data.summary.prCount / weeksInPeriod * 4.33).toFixed(1)} / mo avg`}
+            sub={`${(data.summary.prCount / Math.max(1, weeksInPeriod / 4.33)).toFixed(1)} / mo avg`}
           />
         </div>
       )}
@@ -181,10 +182,12 @@ function OverviewTab({
         <Card className="p-6 text-center text-sm text-muted-foreground">
           <Activity className="mx-auto mb-2 h-7 w-7 opacity-60" strokeWidth={1.5} />
           <p className="font-semibold text-foreground">
-            {isWeek ? "No workouts yet this week" : "No workouts in this range"}
+            {isWeek ? "No workouts yet this week"
+              : period === "YTD" ? "No workouts yet this year" : "No workouts in this range"}
           </p>
           <p className="mt-1 text-xs">
-            {isWeek ? "Start a workout to see your week take shape." : "Try a longer period."}
+            {isWeek ? "Start a workout to see your week take shape."
+              : period === "YTD" ? "Tap 1Y for the past 12 months." : "Try a longer period."}
           </p>
         </Card>
       ) : (
@@ -692,10 +695,6 @@ function DeltaPill({ value, pct, unit }: { value: number; pct: number; unit: str
       <p className="mt-1 text-[10px] text-muted-foreground">since first workout</p>
     </div>
   )
-}
-
-function shortDate(iso: string) {
-  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })
 }
 
 function ViewToggleBtn({

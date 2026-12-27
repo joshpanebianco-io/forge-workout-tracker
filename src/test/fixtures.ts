@@ -57,8 +57,8 @@ export function fakeSession() {
     access_token: "test-access-token",
     refresh_token: "test-refresh-token",
     token_type: "bearer",
-    expires_in: 86_400,
-    expires_at: Math.floor(Date.now() / 1000) + 86_400,
+    expires_in: 604_800,
+    expires_at: Math.floor(Date.now() / 1000) + 604_800,
     user: { id: USER_ID, email: "test@example.com", aud: "authenticated", app_metadata: {}, user_metadata: {}, created_at: minutesAgo(500_000) },
   }
 }

@@ -44,6 +44,15 @@ export function formatTime(d: Date | string) {
   return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
 }
 
+// Names the year only when it isn't the current one.
+export function shortDate(d: Date | string, now = new Date()) {
+  const date = new Date(d)
+  return date.toLocaleDateString(undefined, {
+    month: "short", day: "numeric",
+    year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
+  })
+}
+
 export function relativeDay(d: Date | string) {
   const date = typeof d === "string" ? new Date(d) : d
   const today = new Date()
@@ -55,7 +64,8 @@ export function relativeDay(d: Date | string) {
   if (diff === 1) return "Yesterday"
   if (diff < 7) return `${diff}d ago`
   if (diff < 30) return `${Math.floor(diff / 7)}w ago`
-  return `${Math.floor(diff / 30)}mo ago`
+  if (diff < 365) return `${Math.floor(diff / 30)}mo ago`
+  return `${Math.floor(diff / 365)}y ago`
 }
 
 export function startOfWeek(d: Date) {
@@ -81,14 +91,16 @@ export function isSameDay(a: Date, b: Date) {
   )
 }
 
-export function formatWeekRange(start: Date) {
+export function formatWeekRange(start: Date, now = new Date()) {
   const end = addDays(start, 6)
+  const thisYear = [start, end].some((d) => d.getFullYear() === now.getFullYear())
+  const year = thisYear ? "" : `, ${end.getFullYear()}`
   const sameMonth = start.getMonth() === end.getMonth()
   const monthFmt: Intl.DateTimeFormatOptions = { month: "short" }
   if (sameMonth) {
-    return `${start.toLocaleDateString(undefined, monthFmt)} ${start.getDate()} – ${end.getDate()}`
+    return `${start.toLocaleDateString(undefined, monthFmt)} ${start.getDate()} – ${end.getDate()}${year}`
   }
-  return `${start.toLocaleDateString(undefined, monthFmt)} ${start.getDate()} – ${end.toLocaleDateString(undefined, monthFmt)} ${end.getDate()}`
+  return `${start.toLocaleDateString(undefined, monthFmt)} ${start.getDate()} – ${end.toLocaleDateString(undefined, monthFmt)} ${end.getDate()}${year}`
 }
 
 export function startOfMonth(d: Date) {
@@ -118,9 +130,11 @@ export function localMonthKey(d: Date) {
   return `${y}-${m}`
 }
 
+// A month before 31 December is 30 November, not "31 November" (1 December).
 export function addMonths(d: Date, n: number) {
   const date = new Date(d)
   date.setMonth(date.getMonth() + n)
+  if (date.getDate() !== d.getDate()) date.setDate(0)
   return date
 }
 
@@ -155,5 +169,5 @@ export function weekLabel(start: Date, now = new Date()) {
   if (isSameDay(start, lastWeek)) return "Last week"
   const weeksAgo = Math.round((thisWeek.getTime() - start.getTime()) / (7 * 86_400_000))
   if (weeksAgo > 0 && weeksAgo < 8) return `${weeksAgo} weeks ago`
-  return formatWeekRange(start)
+  return formatWeekRange(start, now)
 }

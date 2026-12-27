@@ -34,6 +34,7 @@ export type MutationKind =
   | "discardWorkout"
   | "addExerciseToWorkout"
   | "removeExerciseFromWorkout"
+  | "reorderExercises"
   | "updateProfile"
   | "createExercise"
   | "deleteExercise"
@@ -41,6 +42,7 @@ export type MutationKind =
   | "renameExerciseOwn"
   | "createRoutine"
   | "updateRoutine"
+  | "updateRoutineTargets"
   | "deleteRoutine"
   | "reorderRoutines"
   | "startEmptyWorkout"
@@ -252,6 +254,13 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
       if (error) throw error
       return
     }
+    case "reorderExercises": {
+      const { error } = await supabase
+        .from("workout_exercises")
+        .upsert(payload.rows, { onConflict: "id" })
+      if (error) throw error
+      return
+    }
     case "updateProfile": {
       const { error } = await supabase
         .from("profiles")
@@ -331,6 +340,16 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         p_exercises: payload.exercises,
       })
       if (error) throw error
+      return
+    }
+    case "updateRoutineTargets": {
+      const targets = payload.targets as { exerciseId: string; sets: number; targetReps: string }[]
+      const results = await Promise.all(targets.map((t) => supabase
+        .from("routine_exercises")
+        .update({ target_sets: t.sets, target_reps: t.targetReps })
+        .eq("routine_id", payload.routineId)
+        .eq("exercise_id", t.exerciseId)))
+      for (const { error } of results) if (error) throw error
       return
     }
     case "deleteRoutine": {

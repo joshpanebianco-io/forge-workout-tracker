@@ -1,7 +1,7 @@
 import * as React from "react"
 import {
   Check, Plus, Timer, Trophy, Flame, ChevronDown, ChevronUp, Loader2, MoreVertical, Trash2,
-  Pencil,
+  Pencil, ArrowUpDown,
 } from "lucide-react"
 import { ScreenHeader } from "@/components/ScreenHeader"
 import { Card } from "@/components/ui/card"
@@ -12,17 +12,19 @@ import {
   updateSets, withSet, withoutSet, withSetUpdates, finishWorkout,
   startWorkoutFromRoutine, startEmptyWorkout, addExerciseToWorkout,
   removeExerciseFromWorkout, discardWorkout, deleteSet,
+  reorderExercises, updateRoutine, withOrder, withRoutineOrder,
   type SetUpdate, type SetValues,
 } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { ExercisePickerSheet } from "@/components/ExercisePickerSheet"
 import { SetEditorSheet } from "@/components/SetEditorSheet"
+import { ReorderSheet } from "@/components/ReorderSheet"
 import { FinishSummary } from "@/components/FinishSummary"
 import { WorkoutTitleEditSheet } from "@/components/WorkoutTitleEditSheet"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import type { NavigateOptions, Tab } from "@/components/BottomNav"
 import type { Exercise, ExerciseLog, Routine, SetEntry, Workout as WorkoutType } from "@/lib/types"
-import { beats, fmtLift, summarise, type ExerciseHistory, type WorkoutSummary } from "@/lib/lifts"
+import { beats, fmtLift, fmtTarget, summarise, type ExerciseHistory, type WorkoutSummary } from "@/lib/lifts"
 import { dismissUndo, offerUndo } from "@/lib/undo"
 import { cn, errorMessage, fmtElapsed } from "@/lib/utils"
 import { useWorkoutSession, useTick, RestDefaults } from "@/lib/session"
@@ -226,6 +228,7 @@ function ActiveSession({
   const [removingEx, setRemovingEx] = React.useState(false)
   const [removeExError, setRemoveExError] = React.useState<string | null>(null)
   const [renameOpen, setRenameOpen] = React.useState(false)
+  const [reorderOpen, setReorderOpen] = React.useState(false)
 
   const session = useWorkoutSession()
   // syncWorkout / startRest are referentially stable (useCallback w/ []) but
@@ -258,7 +261,7 @@ function ActiveSession({
 
   const history = useExerciseHistory(workout.id, workout.date, logs.map((l) => l.exercise.id)).data
   const targets = React.useMemo(
-    () => new Map(routine?.exercises.map((e) => [e.exerciseId, e.targetReps])),
+    () => new Map(routine?.exercises.map((e) => [e.exerciseId, fmtTarget(e.sets, e.targetReps)])),
     [routine],
   )
 
@@ -437,6 +440,36 @@ function ActiveSession({
     }
   }
 
+  const applyOrder = async (ids: string[]) => {
+    const before = logsRef.current
+    const ordered = withOrder(before, ids)
+    setLogs(ordered)
+    try {
+      await reorderExercises(workout.id, ordered)
+    } catch (e) {
+      setLogs(before)
+      throw e
+    }
+  }
+
+  const handleReorder = async (ids: string[], alsoRoutine: boolean) => {
+    const before = logsRef.current
+    const target = alsoRoutine ? routine : undefined
+    await applyOrder(ids)
+    if (target) {
+      const exerciseIds = ids.flatMap((id) => before.find((l) => l.id === id)?.exercise.id ?? [])
+      await updateRoutine(target.id, { ...target, exercises: withRoutineOrder(target.exercises, exerciseIds) })
+    }
+    offerUndo(target ? `Order saved to ${target.name}` : "Order changed", async () => {
+      try {
+        await applyOrder(before.map((l) => l.id))
+        if (target) await updateRoutine(target.id, target)
+      } catch (e) {
+        console.error(e)
+      }
+    })
+  }
+
   const handlePickExercises = async (picked: Exercise[]) => {
     setPickerAdding(true)
     try {
@@ -524,6 +557,18 @@ function ActiveSession({
 
       {/* Exercises */}
       <div className="flex flex-col gap-3 px-5">
+        {logs.length > 1 && (
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-muted-foreground">{logs.length} exercises</h2>
+            <button
+              onClick={() => setReorderOpen(true)}
+              disabled={pickerAdding}
+              className="tint-blue flex h-11 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold disabled:opacity-50"
+            >
+              <ArrowUpDown className="h-4 w-4" /> Reorder
+            </button>
+          </div>
+        )}
         {logs.length === 0 ? (
           <Card className="p-6 text-center text-sm text-muted-foreground">
             No exercises yet. Tap "Add exercise" below.
@@ -564,7 +609,7 @@ function ActiveSession({
               {!isCollapsed && (
                 <div className="px-4 pb-4">
                   <div className="mb-3 flex gap-2">
-                    {target && <Hint label="Target" value={fmtTarget(target)} highlight />}
+                    {target && <Hint label="Target" value={target} highlight />}
                     <Hint label="Last time" value={fmtLast(past)} />
                   </div>
                   <div className="grid grid-cols-[24px_1fr_1fr_40px_32px_44px] items-center gap-1.5 pb-1.5 pl-2 pr-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -638,6 +683,20 @@ function ActiveSession({
           onClose={() => setEditSet(null)}
           onSave={(values, tick) => handleSaveSet(editLog, editIndex, values, tick)}
           onDelete={() => handleDeleteSet(editLog.id, editSet.setId)}
+        />
+      )}
+
+      {reorderOpen && (
+        <ReorderSheet
+          items={logs.map((l) => ({
+            id: l.id,
+            name: (exerciseByLog.get(l.id) ?? l.exercise).name,
+            done: l.sets.filter((s) => s.done).length,
+            total: l.sets.length,
+          }))}
+          routineName={routine?.name}
+          onClose={() => setReorderOpen(false)}
+          onSave={handleReorder}
         />
       )}
 
@@ -773,10 +832,6 @@ function Hint({ label, value, highlight = false }: { label: string; value: strin
 }
 
 // Targets are free text: "8", "8-12", but also things like "AMRAP".
-function fmtTarget(target: string) {
-  return /^[\d\s–-]+$/.test(target) ? `${target.trim()} reps` : target
-}
-
 function fmtLast(past: ExerciseHistory | undefined) {
   if (past?.last === undefined) return "–"
   return past.last ? fmtLift(past.last) : "First time"

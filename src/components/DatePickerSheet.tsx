@@ -1,7 +1,7 @@
 import * as React from "react"
 import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react"
 import { Sheet } from "@/components/ui/sheet"
-import { useMonthWorkoutDates } from "@/lib/api"
+import { useWorkoutDates } from "@/lib/api"
 import {
   addDays, addMonths, isSameDay, startOfMonth, startOfWeek, cn,
 } from "@/lib/utils"
@@ -25,13 +25,17 @@ export function DatePickerSheet({
     return d
   }, [])
 
-  const [viewMonth, setViewMonth] = React.useState<Date>(() => startOfMonth(selectedWeekStart))
+  // This week can start in the month before, as on New Year's Day.
+  const openOn = isSameDay(selectedWeekStart, startOfWeek(today)) ? today : selectedWeekStart
+  const [viewMonth, setViewMonth] = React.useState<Date>(() => startOfMonth(openOn))
 
   React.useEffect(() => {
-    if (open) setViewMonth(startOfMonth(selectedWeekStart))
-  }, [open, selectedWeekStart])
+    if (open) setViewMonth(startOfMonth(openOn))
+  }, [open, openOn])
 
-  const { data: workoutDates, loading } = useMonthWorkoutDates(viewMonth)
+  // The grid also shows the end of the month before and the start of the next.
+  const firstCell = React.useMemo(() => startOfWeek(startOfMonth(viewMonth)), [viewMonth])
+  const { data: workoutDates, loading } = useWorkoutDates(firstCell, 42)
 
   const dotSet = React.useMemo(() => {
     const set = new Set<string>()
@@ -43,8 +47,6 @@ export function DatePickerSheet({
   }, [workoutDates])
 
   const cells = React.useMemo(() => {
-    const monthStart = startOfMonth(viewMonth)
-    const firstCell = startOfWeek(monthStart)
     return Array.from({ length: 42 }, (_, i) => {
       const day = addDays(firstCell, i)
       day.setHours(0, 0, 0, 0)
@@ -59,7 +61,7 @@ export function DatePickerSheet({
           day.getTime() < addDays(selectedWeekStart, 7).getTime(),
       }
     })
-  }, [viewMonth, dotSet, today, selectedWeekStart])
+  }, [firstCell, viewMonth, dotSet, today, selectedWeekStart])
 
   const canGoNext = viewMonth.getTime() < startOfMonth(today).getTime()
 

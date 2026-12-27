@@ -8,6 +8,7 @@ import { Home } from "@/screens/Home"
 import { Workout } from "@/screens/Workout"
 import { useAuth } from "@/lib/auth"
 import { ensureExercisesCached } from "@/lib/api"
+import { useToday } from "@/lib/today"
 import { SwUpdateProvider } from "@/lib/sw-update"
 
 // Code-split everything except the two screens you land on first
@@ -38,6 +39,7 @@ export default function App() {
   const [statsInitTab, setStatsInitTab] = useState<string | null>(null)
   const [routineToStart, setRoutineToStart] = useState<string | null>(null)
   const { session, loading } = useAuth()
+  const today = useToday().getTime()
   const userId = session?.user.id
 
   useEffect(() => {
@@ -72,12 +74,12 @@ export default function App() {
           {tab === "workout" && <Workout startRoutineId={routineToStart} onNavigate={navigate} />}
           {tab === "history" && (
             <Suspense fallback={<ScreenFallback />}>
-              <History />
+              <History key={today} />
             </Suspense>
           )}
           {tab === "stats" && (
             <Suspense fallback={<ScreenFallback />}>
-              <Stats key={statsInitTab ?? "_"} initialTab={statsInitTab ?? "overview"} />
+              <Stats key={`${statsInitTab ?? "_"}:${today}`} initialTab={statsInitTab ?? "overview"} />
             </Suspense>
           )}
           {tab === "profile" && (

@@ -34,6 +34,26 @@ export function fmtLift({ weight, reps }: Lift) {
   return weight > 0 ? `${weight} kg × ${reps}` : plural(reps, "rep")
 }
 
+// What a routine should start with next time: the sets ticked this time. An
+// exercise that was skipped is left out, so it keeps the target it had.
+export function targetsFrom(logs: ExerciseLog[]) {
+  return logs.flatMap((log) => {
+    const reps = log.sets.filter((s) => s.done).map((s) => s.reps)
+    if (reps.length === 0) return []
+    const [low, high] = [Math.min(...reps), Math.max(...reps)]
+    return [{
+      exerciseId: log.exercise.id,
+      sets: reps.length,
+      targetReps: low === high ? `${low}` : `${low}-${high}`,
+    }]
+  })
+}
+
+export function fmtTarget(sets: number, reps: string) {
+  const plain = /^\d+(\s*[–-]\s*\d+)?$/.test(reps.trim())
+  return `${sets} × ${plain ? `${reps.replace(/\s*-\s*/, "–").trim()} reps` : reps}`
+}
+
 export type WorkoutSummary = {
   title: string
   minutes: number

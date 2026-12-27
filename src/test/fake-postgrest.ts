@@ -203,6 +203,16 @@ export class FakePostgrest {
       headers: { "content-type": "application/json", ...headers },
       body: req.method === "HEAD" || body === null ? null : JSON.stringify(body),
     })
+    if (table === "rpc/update_routine_with_exercises") {
+      const p = JSON.parse(req.body ?? "{}")
+      const routine = this.tables.routines.find((r) => r.id === p.p_routine_id)
+      if (!routine) return json(400, { message: "Routine not found or not owned by current user" })
+      Object.assign(routine, { name: p.p_name, description: p.p_description, schedule: p.p_schedule, color: p.p_color })
+      this.tables.routine_exercises = this.tables.routine_exercises
+        .filter((re) => re.routine_id !== routine.id)
+        .concat(p.p_exercises.map((e: Row) => ({ id: crypto.randomUUID(), routine_id: routine.id, ...e })))
+      return json(204, null)
+    }
     if (table !== "personal_records" && !this.tables[table]) return json(404, { message: `unknown table ${table}` })
 
     const params = [...url.searchParams].filter(([k]) => !["select", "order", "limit", "offset", "columns", "on_conflict"].includes(k))
@@ -241,10 +251,10 @@ export class FakePostgrest {
         const existing = conflict && prefer.includes("merge-duplicates")
           ? this.tables[table].find((r) => conflict.every((c) => r[c] === row[c]))
           : undefined
-        if (existing) { Object.assign(existing, row); continue }
-        const message = this.violated(table, row)
+        const message = this.violated(table, { ...existing, ...row }, existing)
         if (message) return json(409, { code: "23505", message })
-        this.tables[table].push(row)
+        if (existing) Object.assign(existing, row)
+        else this.tables[table].push(row)
       }
       return json(201, null)
     }

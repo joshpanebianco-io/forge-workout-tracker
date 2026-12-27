@@ -212,7 +212,7 @@ describe("deleting a set", () => {
 describe("targets and last session", () => {
   it("shows both, with the strongest set from last time", async () => {
     await startPushDay(pastBench(60, 8))
-    expect(card("Bench Press").getByText("8 reps")).toBeTruthy()
+    expect(card("Bench Press").getByText("2 × 8 reps")).toBeTruthy()
     expect(card("Bench Press").getByText("60 kg × 8")).toBeTruthy()
     expect(card("Overhead Press").getByText("First time")).toBeTruthy()
   })

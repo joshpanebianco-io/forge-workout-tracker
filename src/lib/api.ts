@@ -4,7 +4,12 @@ import { useAuth } from "./auth"
 import {
   addDays, startOfWeek, startOfMonth, startOfDay, localDayKey, localMonthKey, weekStreak,
 } from "./utils"
-import { beats, estimated1RM, topSet, type ExerciseHistory, type Lift } from "./lifts"
+import {
+  NO_STATS, historyStatsAsOf, periodStart, statsAsOf, weeksCovered,
+  type HistoryStats, type Stats, type TrendsPeriod,
+} from "./stats"
+import { onDayChange, useToday } from "./today"
+import { beats, estimated1RM, targetsFrom, topSet, type ExerciseHistory, type Lift } from "./lifts"
 import { MAX_SESSION_MIN, sessionDeadline } from "./session-limit"
 import { readCache, writeCache, dropUserCache } from "./cache"
 import {
@@ -209,6 +214,7 @@ if (typeof window !== "undefined") {
   // Waiting for the drain (rather than a fixed delay) means the refetch never
   // races ahead of the writes it's meant to observe.
   onDrainComplete(() => pulseRevalidation())
+  onDayChange(pulseRevalidation)
 }
 
 // Module-level mirror of the mutation queue length. Reading it synchronously
@@ -371,6 +377,9 @@ function useAsync<T>(
     sharedFetch(fetchKey, fetcher)
       .then((d) => {
         if (cancelled) return
+        // Only a successful load outranks the saved copy; a failed one leaves
+        // it free to show.
+        networkSettled = true
         if (cacheEnabled && cachePatchSeq.get(cacheKey!) !== patchSeq) {
           setVersion((v) => v + 1)
           return
@@ -398,7 +407,6 @@ function useAsync<T>(
       })
       .finally(() => {
         if (cancelled) return
-        networkSettled = true
         if (!settledRef.current) {
           settledRef.current = true
           setLoading(false)
@@ -614,12 +622,10 @@ export function useWeeklyWorkouts(weekStart: Date) {
   })
 }
 
-export function useMonthWorkoutDates(monthStart: Date) {
+export function useWorkoutDates(start: Date, days: number) {
   const { user } = useAuth()
-  const startIso = monthStart.toISOString()
-  const end = new Date(monthStart)
-  end.setMonth(end.getMonth() + 1)
-  const endIso = end.toISOString()
+  const startIso = start.toISOString()
+  const endIso = addDays(start, days).toISOString()
   return useAsync<string[]>(async () => {
     if (!user) return []
     const { data, error } = await supabase
@@ -722,29 +728,15 @@ export function useProfile() {
 // ---------------------------------------------------------------------
 // derived stats (computed from workouts)
 // ---------------------------------------------------------------------
-export type Stats = {
-  thisWeek: { workouts: number; sets: number; minutes: number; prCount: number }
-  lastWeek: { workouts: number; sets: number; minutes: number; prCount: number }
-  streak: number
-  totalWorkouts: number
-}
-
 export function useStats() {
   const { user } = useAuth()
-  return useAsync<Stats>(async () => {
-    if (!user) {
-      return {
-        thisWeek: { workouts: 0, sets: 0, minutes: 0, prCount: 0 },
-        lastWeek: { workouts: 0, sets: 0, minutes: 0, prCount: 0 },
-        streak: 0,
-        totalWorkouts: 0,
-      }
-    }
+  const today = useToday()
+  const result = useAsync<Stats>(async () => {
+    if (!user) return NO_STATS
     const thisWeekStart = startOfWeek(new Date())
     const lastWeekStart = addDays(thisWeekStart, -7)
 
-    const [{ count: total }, { data: recent }, { data: prDates }, { data: allDates }] =
-      await Promise.all([
+    const responses = await Promise.all([
         supabase
           .from("workouts")
           .select("*", { count: "exact", head: true })
@@ -768,6 +760,9 @@ export function useStats() {
           .order("started_at", { ascending: false })
           .limit(1000),
       ])
+    // Without this a dropped request would save a streak of 0.
+    for (const { error } of responses) if (error) throw error
+    const [{ count: total }, { data: recent }, { data: prDates }, { data: allDates }] = responses
 
     const thisWeek = { workouts: 0, sets: 0, minutes: 0, prCount: 0 }
     const lastWeek = { workouts: 0, sets: 0, minutes: 0, prCount: 0 }
@@ -791,30 +786,23 @@ export function useStats() {
     }
 
     return {
+      week: localDayKey(thisWeekStart),
       thisWeek,
       lastWeek,
       streak: weekStreak((allDates ?? []).map((w) => w.started_at)),
       totalWorkouts: total ?? 0,
     }
-  }, [user?.id], {
-    thisWeek: { workouts: 0, sets: 0, minutes: 0, prCount: 0 },
-    lastWeek: { workouts: 0, sets: 0, minutes: 0, prCount: 0 },
-    streak: 0,
-    totalWorkouts: 0,
-  }, { cacheKey: "stats", userId: user?.id ?? null })
+  }, [user?.id], NO_STATS, { cacheKey: "stats", userId: user?.id ?? null })
+  return { ...result, data: React.useMemo(() => statsAsOf(result.data, today), [result.data, today]) }
 }
 
 // ---------------------------------------------------------------------
 // history header aggregate (scales independent of total workout count)
 // ---------------------------------------------------------------------
-export type HistoryStats = {
-  monthCount: number
-  avgHoursPerWeek: number
-}
-
 export function useHistoryStats() {
   const { user } = useAuth()
-  return useAsync<HistoryStats>(async () => {
+  const today = useToday()
+  const result = useAsync<HistoryStats>(async () => {
     if (!user) return { monthCount: 0, avgHoursPerWeek: 0 }
 
     const monthStart = new Date()
@@ -837,6 +825,7 @@ export function useHistoryStats() {
       ),
     ])
 
+    if (monthRes.error) throw monthRes.error
     const monthCount = monthRes.count ?? 0
     let avgHoursPerWeek = 0
     if (all.length > 0) {
@@ -846,10 +835,11 @@ export function useHistoryStats() {
       avgHoursPerWeek = totalMinutes / weeks / 60
     }
 
-    return { monthCount, avgHoursPerWeek }
+    return { month: localMonthKey(monthStart), monthCount, avgHoursPerWeek }
   }, [user?.id], { monthCount: 0, avgHoursPerWeek: 0 }, {
     cacheKey: "historyStats", userId: user?.id ?? null,
   })
+  return { ...result, data: historyStatsAsOf(result.data, today) }
 }
 
 // ---------------------------------------------------------------------
@@ -1079,8 +1069,6 @@ export function useWeeklyMuscleBreakdown() {
 // ---------------------------------------------------------------------
 // trends (period-filtered analytical data)
 // ---------------------------------------------------------------------
-export type TrendsPeriod = "1W" | "1M" | "3M" | "6M" | "YTD" | "1Y" | "ALL"
-
 export type TrendsWeek = {
   weekStart: string
   label: string
@@ -1114,29 +1102,26 @@ export type TrendsData = {
   bucket: "day" | "week" | "month"
 }
 
-function periodStart(period: TrendsPeriod, earliest: Date | null): Date {
-  const now = new Date()
-  const d = new Date(now)
-  switch (period) {
-    case "1W": return startOfWeek(now)
-    case "1M": d.setMonth(d.getMonth() - 1); break
-    case "3M": d.setMonth(d.getMonth() - 3); break
-    case "6M": d.setMonth(d.getMonth() - 6); break
-    case "YTD": d.setMonth(0); d.setDate(1); break
-    case "1Y": d.setFullYear(d.getFullYear() - 1); break
-    case "ALL": {
-      if (earliest) return earliest
-      d.setMonth(d.getMonth() - 3)
-      break
-    }
-  }
-  d.setHours(0, 0, 0, 0)
-  return d
+async function fetchFirstWorkoutDate(): Promise<Date | null> {
+  const { data, error } = await supabase
+    .from("workouts")
+    .select("started_at")
+    .not("ended_at", "is", null)
+    .order("started_at", { ascending: true })
+    .limit(1)
+  if (error) throw error
+  return data?.[0] ? new Date(data[0].started_at) : null
 }
 
 export function useTrends(period: TrendsPeriod) {
   const { user } = useAuth()
   const epoch = useOverrideEpoch()
+  const today = useToday()
+  // These two start over on a set date, so last week's or last year's saved
+  // numbers must not stand in for the new one's.
+  const cacheKey = period === "1W" || period === "YTD"
+    ? `trends:${period}:${localDayKey(periodStart(period, today))}`
+    : `trends:${period}`
   return useAsync<TrendsData>(async () => {
     const empty: TrendsData = {
       summary: { sessions: 0, sets: 0, prCount: 0, totalMinutes: 0, avgSessionMinutes: 0, avgSessionsPerWeek: 0, weeksInPeriod: 0 },
@@ -1148,23 +1133,18 @@ export function useTrends(period: TrendsPeriod) {
     }
     if (!user) return empty
 
-    let earliestWorkout: Date | null = null
-    if (period === "ALL") {
-      const { data: earliest } = await supabase
-        .from("workouts")
-        .select("started_at")
-        .not("ended_at", "is", null)
-        .order("started_at", { ascending: true })
-        .limit(1)
-      earliestWorkout = earliest?.[0] ? new Date(earliest[0].started_at) : null
-    }
-    const startDate = periodStart(period, earliestWorkout)
+    const firstWorkoutDate = period === "1W" ? null : fetchFirstWorkoutDate()
+    const startDate = period === "ALL"
+      ? (await firstWorkoutDate) ?? periodStart("3M")
+      : periodStart(period)
 
     const [
+      firstWorkout,
       workouts,
       { data: prData, error: pErr },
       overrides,
     ] = await Promise.all([
+      firstWorkoutDate,
       fetchAllRows((from, to) =>
         supabase
           .from("workouts")
@@ -1301,7 +1281,7 @@ export function useTrends(period: TrendsPeriod) {
       if (weekly.length >= 2) weekly[weekly.length - 2].label = "Last wk"
     }
 
-    const weeksInPeriod = Math.max(1, weekCount)
+    const weeksInPeriod = weeksCovered(startDate, firstWorkout)
     const avgSessionsPerWeek = totalSessions / weeksInPeriod
     const avgSessionMinutes = totalSessions > 0 ? totalMinutes / totalSessions : 0
 
@@ -1340,14 +1320,14 @@ export function useTrends(period: TrendsPeriod) {
       prs,
       bucket: useDaily ? "day" : useMonthly ? "month" : "week",
     }
-  }, [user?.id, period, epoch], {
+  }, [user?.id, cacheKey, epoch], {
     summary: { sessions: 0, sets: 0, prCount: 0, totalMinutes: 0, avgSessionMinutes: 0, avgSessionsPerWeek: 0, weeksInPeriod: 0 },
     weekly: [],
     muscleAvg: [],
     topMuscles: [],
     prs: [],
     bucket: "week",
-  }, { cacheKey: `trends:${period}`, userId: user?.id ?? null })
+  }, { cacheKey, userId: user?.id ?? null })
 }
 
 // ---------------------------------------------------------------------
@@ -1589,6 +1569,32 @@ export async function finishWorkout(
     endedAt: opts.endedAt ?? new Date().toISOString(),
     onlyIfOpen: opts.onlyIfOpen ?? false,
   })
+
+  // The workout is saved by now, so this failing mustn't look like it wasn't.
+  if (activeBefore?.id === workoutId) {
+    await rememberTargets(userId, activeBefore)
+      .catch((e) => console.error("Couldn't update the routine's targets", e))
+  }
+}
+
+// Next time the routine starts with the sets and reps done this time. Only the
+// numbers are sent, so a routine edited on another device keeps its exercises.
+async function rememberTargets(userId: string | null, workout: Workout) {
+  const { routineId } = workout
+  if (!routineId) return
+  const routines = (memCache.get("routines") as Routine[] | undefined)
+    ?? await readCache<Routine[]>(userId, "routines")
+    ?? []
+  const current = routines.find((r) => r.id === routineId)?.exercises ?? []
+  const targets = targetsFrom(workout.exercises).filter((t) => current.some((e) =>
+    e.exerciseId === t.exerciseId && (e.sets !== t.sets || e.targetReps !== t.targetReps)))
+  if (targets.length === 0) return
+  const byExercise = new Map(targets.map((t) => [t.exerciseId, t]))
+  await patchCache<Routine[]>(userId, "routines", (prev) => (prev ?? []).map((r) =>
+    r.id === routineId
+      ? { ...r, exercises: r.exercises.map((e) => byExercise.get(e.exerciseId) ?? e) }
+      : r))
+  await runMutation("updateRoutineTargets", { routineId, targets })
 }
 
 const autoClosing = new Map<string, Promise<Workout | null>>()
@@ -1802,6 +1808,45 @@ export async function clearMyData(userId: string) {
 // set mutations
 // ---------------------------------------------------------------------
 export type SetValues = { weight: number; reps: number; rest: number | null }
+// Positions are unique within a workout and checked row by row, so swapping two
+// would clash. Everything moves past the highest one in use instead.
+export function withOrder(logs: ExerciseLog[], ids: string[]): ExerciseLog[] {
+  const top = Math.max(0, ...logs.map((l) => l.position))
+  const rank = (l: ExerciseLog) => (ids.includes(l.id) ? ids.indexOf(l.id) : ids.length)
+  return [...logs]
+    .sort((a, b) => rank(a) - rank(b))
+    .map((l, i) => ({ ...l, position: top + 1 + i }))
+}
+
+// Exercises that weren't in the workout keep their place in the routine.
+export function withRoutineOrder(exercises: Routine["exercises"], exerciseIds: string[]) {
+  const moved = exerciseIds.flatMap((id) => exercises.find((e) => e.exerciseId === id) ?? [])
+  let next = 0
+  return exercises.map((e) => (exerciseIds.includes(e.exerciseId) ? moved[next++] : e))
+}
+
+export async function reorderExercises(workoutId: string, ordered: ExerciseLog[]) {
+  const userId = await activeUserId()
+  const before = await readActive(userId)
+  const positions = new Map(ordered.map((l) => [l.id, l.position]))
+  await patchActiveWorkout(userId, (w) => w.id === workoutId ? {
+    ...w,
+    exercises: w.exercises
+      .map((e) => ({ ...e, position: positions.get(e.id) ?? e.position }))
+      .sort((a, b) => a.position - b.position),
+  } : w)
+  try {
+    await runMutation("reorderExercises", {
+      rows: ordered.map((l) => ({
+        id: l.id, workout_id: workoutId, exercise_id: l.exercise.id, position: l.position,
+      })),
+    })
+  } catch (e) {
+    await patchCache<Workout | null>(userId, "active", () => before)
+    throw e
+  }
+}
+
 export type SetUpdate = { ids: string[]; patch: Partial<SetValues> & { done?: boolean } }
 
 export function withSetUpdates(logs: ExerciseLog[], updates: SetUpdate[]): ExerciseLog[] {
@@ -2360,8 +2405,8 @@ function pickPrefillFor(
   if (!lastSets || lastSets.length === 0) {
     return { weight: 0, reps: 0, rest: null }
   }
-  const exact = lastSets.find((s) => s.set_number === setNumber)
-  const match = exact ?? lastSets[lastSets.length - 1]
+  // By place, not set_number: skipped and deleted sets leave gaps in those.
+  const match = lastSets[setNumber - 1] ?? lastSets[lastSets.length - 1]
   return { weight: match.weight_kg, reps: match.reps, rest: match.rest_seconds }
 }
 
