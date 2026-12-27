@@ -46,6 +46,7 @@ const UNIQUE: Record<string, { columns: string[]; where?: (r: Row) => boolean }[
   sets: [{ columns: ["id"] }, { columns: ["workout_exercise_id", "set_number"] }],
   exercises: [{ columns: ["id"] }],
   routines: [{ columns: ["id"] }, { columns: ["user_id", "position"] }],
+  routine_exercises: [{ columns: ["routine_id", "position"] }],
 }
 
 function splitTop(s: string): string[] {

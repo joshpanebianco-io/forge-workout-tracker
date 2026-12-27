@@ -1,6 +1,6 @@
 import * as React from "react"
 import type { Session, User } from "@supabase/supabase-js"
-import { supabase } from "./supabase"
+import { savedSession, supabase } from "./supabase"
 import { dropUserCache, dropAllCache } from "./cache"
 import { clearMemoryCache } from "./api"
 
@@ -17,17 +17,24 @@ type AuthContextValue = {
 const AuthContext = React.createContext<AuthContextValue | null>(null)
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [session, setSession] = React.useState<Session | null>(null)
-  const [loading, setLoading] = React.useState(true)
-  const lastUserIdRef = React.useRef<string | null | undefined>(undefined)
+  // Start from the saved sign-in, so the app opens at once and without signal.
+  // Supabase renews it in the background, and reports nobody signed in for as
+  // long as it can't.
+  const [session, setSession] = React.useState<Session | null>(savedSession)
+  const [loading, setLoading] = React.useState(session === null)
+  const lastUserIdRef = React.useRef<string | null | undefined>(session?.user.id)
 
   React.useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session)
-      lastUserIdRef.current = data.session?.user.id ?? null
-      setLoading(false)
-    })
-    const { data: sub } = supabase.auth.onAuthStateChange((event, s) => {
+    supabase.auth.getSession()
+      .then(({ data }) => {
+        const current = data.session ?? savedSession()
+        lastUserIdRef.current = current?.user.id ?? null
+        setSession(current)
+      })
+      .catch(() => { /* keep the saved one */ })
+      .finally(() => setLoading(false))
+    const { data: sub } = supabase.auth.onAuthStateChange((event, reported) => {
+      const s = event === "SIGNED_OUT" ? null : reported ?? savedSession()
       const nextUserId = s?.user.id ?? null
       const prevUserId = lastUserIdRef.current
 

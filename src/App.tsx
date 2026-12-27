@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react"
 import { Loader2 } from "lucide-react"
 import { AppShell } from "@/components/AppShell"
 import { RotatePrompt } from "@/components/RotatePrompt"
+import { RefusedChanges } from "@/components/RefusedChanges"
 import { SessionAutoClose } from "@/components/SessionAutoClose"
 import type { NavigateOptions, Tab } from "@/components/BottomNav"
 import { Home } from "@/screens/Home"
@@ -38,6 +39,7 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("home")
   const [statsInitTab, setStatsInitTab] = useState<string | null>(null)
   const [routineToStart, setRoutineToStart] = useState<string | null>(null)
+  const [workoutReloads, setWorkoutReloads] = useState(0)
   const { session, loading } = useAuth()
   const today = useToday().getTime()
   const userId = session?.user.id
@@ -50,6 +52,13 @@ export default function App() {
     setTab(next)
     setStatsInitTab(next === "stats" ? (opts?.statsTab ?? null) : null)
     setRoutineToStart(next === "workout" ? (opts?.startRoutineId ?? null) : null)
+  }
+
+  // An open workout keeps its own copy of the sets, so it has to start again to
+  // stop showing a change that was refused.
+  const reloadWorkout = () => {
+    setRoutineToStart(null)
+    setWorkoutReloads((n) => n + 1)
   }
 
   if (loading) {
@@ -70,8 +79,9 @@ export default function App() {
       ) : (
         <AppShell active={tab} onChange={(t) => navigate(t)}>
           <SessionAutoClose />
+          <RefusedChanges onDismiss={reloadWorkout} />
           {tab === "home" && <Home onNavigate={navigate} />}
-          {tab === "workout" && <Workout startRoutineId={routineToStart} onNavigate={navigate} />}
+          {tab === "workout" && <Workout key={workoutReloads} startRoutineId={routineToStart} onNavigate={navigate} />}
           {tab === "history" && (
             <Suspense fallback={<ScreenFallback />}>
               <History key={today} />

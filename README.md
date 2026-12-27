@@ -128,7 +128,7 @@ Launch it from your home screen from then on. To update, pull up *Profile → Ch
 
 `src/lib/api.ts` exposes one hook per view (`useStats`, `useRecentWorkouts`, `useExerciseProgress`, …). Reads hit an in-memory cache, fall back to a versioned IndexedDB cache (`src/lib/cache.ts`), and revalidate from Supabase in the background. Cache keys are namespaced per user id, so signing out or switching accounts evicts the previous user's entries.
 
-Writes go through `src/lib/mutation-queue.ts`, a persisted queue that applies changes optimistically and reconciles with the server. Each mutation serializes to a plain payload — no closures, no React state — so it survives a reload and can be replayed by a fresh client. Inserts pre-generate their UUIDs client-side, which keeps optimistic UI and foreign keys between queued rows consistent. Failed entries retry up to five times before surfacing.
+Writes go through `src/lib/mutation-queue.ts`, a persisted queue that applies changes optimistically and reconciles with the server. Each mutation serializes to a plain payload — no closures, no React state — so it survives a reload and can be replayed by a fresh client. Inserts pre-generate their UUIDs client-side, which keeps optimistic UI and foreign keys between queued rows consistent. Every write is stored on the device before it's sent, and stays there until the server accepts it, so closing the app or losing signal mid-save loses nothing. Server trouble or an expired sign-in means trying again later; only a real refusal drops a change, and the app says so.
 
 ### Service worker
 

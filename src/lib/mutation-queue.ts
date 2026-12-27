@@ -1,4 +1,4 @@
-import { supabase } from "./supabase"
+import { savedUserId, supabase } from "./supabase"
 import { idbGet, idbSet } from "./idb"
 import { isOnline, onNetworkChange } from "./network"
 
@@ -8,11 +8,9 @@ import { isOnline, onNetworkChange } from "./network"
 // queue survives reloads and the entries can be replayed by a "fresh" client
 // after the original tab is gone.
 //
-// The execute function below is the single source of truth for both online
-// and offline writes: when online we call it directly, when offline we
-// persist the payload and call it later from drainQueue(). That symmetry
-// means a queued mutation that drains later goes through the same code path
-// it would have used in the foreground, so behavioral drift is impossible.
+// Every write takes the same path, online or not: it's stored here, sent in
+// order, and removed only once the server has accepted or refused it. So
+// closing the app, or losing signal, half-way through a save never loses it.
 //
 // Inserts pre-generate their own UUIDs in the caller so that optimistic UI
 // state already knows the row id by the time the server inserts it. When the
@@ -21,7 +19,11 @@ import { isOnline, onNetworkChange } from "./network"
 // reference a workout_exercise that's also queued) stay consistent.
 
 const QUEUE_KEY = "q:mutations:v1"
-const MAX_ATTEMPTS = 5
+const REFUSED_KEY = "q:refused:v1"
+// The change is stored by now, so a slow save shouldn't hold up the screen.
+const PATIENCE_MS = 4_000
+const FIRST_RETRY_MS = 2_000
+const LAST_RETRY_MS = 5 * 60_000
 
 export type MutationKind =
   | "toggleSetDone"
@@ -54,24 +56,46 @@ type QueueEntry = {
   id: string
   kind: MutationKind
   payload: unknown
+  // Whoever made the change. Missing on entries queued before 1.1.37.
+  userId?: string | null
   createdAt: number
   attempts: number
   lastError?: string
 }
 
+export type RefusedChange = { id: string; kind: MutationKind; userId: string; message: string }
+
 let memQueue: QueueEntry[] | null = null
-let queueLoadPromise: Promise<QueueEntry[]> | null = null
+let queueLoadPromise: Promise<void> | null = null
 let drainPromise: Promise<void> | null = null
 const queueListeners = new Set<(len: number) => void>()
-// Fired once each time a drain cycle finishes (queue emptied or stopped on a
-// network error). Lets the data layer pulse revalidation so mounted hooks pick
-// up whatever the queue just synced — on reconnect, cold-start replay, or a
-// foreground write that flushed queued predecessors first.
+// Fired after a drain that sent changes nobody was waiting on any more. Lets
+// the data layer pulse revalidation so mounted hooks pick up whatever was just
+// synced: on reconnect, on a cold start, or after a slow save.
 const drainCompleteListeners = new Set<() => void>()
 
+// Callers of runMutation still waiting to hear how their change went.
+const waiting = new Map<string, { resolve: () => void; reject: (e: unknown) => void }>()
+let failures = 0
+let struggling = false
+let retryTimer: ReturnType<typeof setTimeout> | undefined
+let refused: RefusedChange[] = []
+const statusListeners = new Set<() => void>()
+
+// Changes made by another account on this device wait until it signs in again.
+function mine(): QueueEntry[] {
+  const userId = savedUserId()
+  return userId ? (memQueue ?? []).filter((e) => !e.userId || e.userId === userId) : []
+}
+
+function notifyStatusChanged() {
+  statusListeners.forEach((l) => l())
+}
+
 function notifyQueueChanged() {
-  const len = memQueue?.length ?? 0
+  const len = mine().length
   queueListeners.forEach((l) => l(len))
+  notifyStatusChanged()
 }
 
 function notifyDrainComplete() {
@@ -80,45 +104,17 @@ function notifyDrainComplete() {
   })
 }
 
-// Count of direct (online, non-queued) writes currently in flight. The data
-// layer treats these like a non-empty queue when deciding whether to run a
-// background refetch — a fetch started while a write is mid-round-trip can
-// return a pre-write snapshot and clobber the just-applied optimistic state
-// (e.g. a tab remount racing a set toggle).
-let pendingWrites = 0
-const pendingWritesListeners = new Set<(n: number) => void>()
-
-function notifyPendingWrites() {
-  pendingWritesListeners.forEach((l) => l(pendingWrites))
-}
-
-async function loadQueue(): Promise<QueueEntry[]> {
-  if (memQueue) return memQueue
-  if (queueLoadPromise) return queueLoadPromise
-  queueLoadPromise = (async () => {
-    const stored = await idbGet<QueueEntry[]>(QUEUE_KEY)
-    memQueue = stored ?? []
-    return memQueue
-  })()
+// Read memQueue after this rather than returning it here: by the time the caller
+// carried on, it could have been replaced.
+async function loadQueue(): Promise<void> {
+  if (memQueue) return
+  queueLoadPromise ??= idbGet<QueueEntry[]>(QUEUE_KEY).then((stored) => { memQueue = stored ?? [] })
   return queueLoadPromise
 }
 
 async function persistQueue() {
   if (!memQueue) return
   await idbSet(QUEUE_KEY, memQueue)
-}
-
-async function enqueue(kind: MutationKind, payload: unknown): Promise<void> {
-  const q = await loadQueue()
-  q.push({
-    id: crypto.randomUUID(),
-    kind,
-    payload,
-    createdAt: Date.now(),
-    attempts: 0,
-  })
-  await persistQueue()
-  notifyQueueChanged()
 }
 
 function isNetworkError(e: unknown): boolean {
@@ -332,7 +328,9 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         const { error: reErr } = await supabase
           .from("routine_exercises")
           .insert(payload.exercises)
-        if (reErr) throw reErr
+        // These rows have no ids of their own. The routine is new, so a place
+        // that's already taken was filled by an earlier attempt.
+        if (reErr && reErr.code !== "23505") throw reErr
       }
       return
     }
@@ -450,111 +448,139 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
 // Public API
 // --------------------------------------------------------------------------
 
-// Run a mutation: try the network first, queue on offline / network error.
-// All non-network errors (validation, RLS, conflicts) propagate to the caller.
+// Resolves once the change is saved, or is stored and will be sent later.
+// Rejects only if the server refuses it while the caller is still waiting, so
+// the caller can undo it on screen.
 export async function runMutation(
   kind: MutationKind,
   payload: unknown,
 ): Promise<void> {
-  if (!isOnline()) {
-    await enqueue(kind, payload)
-    return
+  await loadQueue()
+  const entry: QueueEntry = {
+    id: crypto.randomUUID(), kind, payload, userId: savedUserId(), createdAt: Date.now(), attempts: 0,
   }
-  // Preserve causal FIFO order. If writes are already queued (e.g. an earlier
-  // one hit a transient network error while navigator stayed "online"), flush
-  // them before running this one directly — otherwise this mutation could
-  // reach the server ahead of a predecessor it depends on (e.g. an addSet
-  // landing before the addExerciseToWorkout that creates its parent row).
-  if ((await getQueueLength()) > 0) {
-    await drainQueue()
-    if ((await getQueueLength()) > 0) {
-      // Drain couldn't fully flush (a predecessor is still failing on the
-      // network, or we just went offline). Queue this one too so ordering is
-      // preserved rather than racing ahead of the backlog.
-      await enqueue(kind, payload)
-      return
-    }
-  }
-  pendingWrites++
-  notifyPendingWrites()
+  const outcome = isOnline() && !struggling
+    ? new Promise<void>((resolve, reject) => waiting.set(entry.id, { resolve, reject }))
+    : null
+  outcome?.catch(() => { /* handled below, once stored */ })
+  memQueue = [...memQueue!, entry]
+  notifyQueueChanged()
+  const stored = persistQueue()
+  drainQueue()
+  await stored
+  if (!outcome) return
+
+  const patience = setTimeout(() => {
+    struggling = true
+    waiting.get(entry.id)?.resolve()
+    waiting.delete(entry.id)
+  }, PATIENCE_MS)
   try {
-    await executeMutation(kind, payload)
-  } catch (e) {
-    if (isNetworkError(e)) {
-      await enqueue(kind, payload)
-      return
-    }
-    throw e
+    await outcome
   } finally {
-    pendingWrites--
-    notifyPendingWrites()
+    clearTimeout(patience)
   }
 }
 
-// Drain the queue in FIFO order. Safe to call concurrently — second caller
-// awaits the first one's promise. Stops on the first network error and
-// resumes when the network comes back.
-export async function drainQueue(): Promise<void> {
-  if (drainPromise) return drainPromise
-  let processedAny = false
-  drainPromise = (async () => {
-    const q = await loadQueue()
-    while (q.length > 0 && isOnline()) {
-      const entry = q[0]
+// Send what's stored, oldest first. Safe to call at any time: a second caller
+// gets the run already under way, which also picks up anything added since.
+export function drainQueue(): Promise<void> {
+  drainPromise ??= drain()
+  return drainPromise
+}
+
+async function drain(): Promise<void> {
+  let sentLater = false
+  try {
+    await loadQueue()
+    for (let entry = mine()[0]; entry && isOnline(); entry = mine()[0]) {
+      let refusal: unknown = null
       try {
         await executeMutation(entry.kind, entry.payload)
-        q.shift()
-        await persistQueue()
-        notifyQueueChanged()
-        processedAny = true
       } catch (e) {
-        entry.attempts++
-        entry.lastError = (e as { message?: string })?.message ?? String(e)
         if (isNetworkError(e)) {
+          entry.attempts++
+          entry.lastError = (e as { message?: string }).message ?? String(e)
           await persistQueue()
+          retryLater()
           break
         }
-        // Non-network error (validation / RLS / conflict). Retrying won't
-        // help — drop after a few attempts so a single bad entry can't
-        // block everything behind it forever.
-        if (entry.attempts >= MAX_ATTEMPTS) {
-          q.shift()
-          processedAny = true
-        }
-        await persistQueue()
-        notifyQueueChanged()
+        refusal = e
       }
+      failures = 0
+      struggling = false
+      clearTimeout(retryTimer)
+      memQueue = memQueue!.filter((e) => e !== entry)
+      // Before anyone hears back, so that a refetch of theirs isn't held up by it.
+      notifyQueueChanged()
+      const caller = waiting.get(entry.id)
+      waiting.delete(entry.id)
+      if (!caller) sentLater = true
+      if (!refusal) caller?.resolve()
+      else if (caller) caller.reject(refusal)
+      else await recordRefusal(entry, refusal)
+      await persistQueue()
     }
-  })()
-  try {
-    await drainPromise
   } finally {
+    waiting.forEach((caller) => caller.resolve())
+    waiting.clear()
     drainPromise = null
   }
-  // Signal only when the cycle actually changed server state (synced or dropped
-  // an entry) — an empty-queue drain (e.g. the cold-start tick) shouldn't force
-  // a redundant refetch. Only the initiating caller reaches here; concurrent
-  // callers returned the shared drainPromise above.
-  if (processedAny) notifyDrainComplete()
+  if (sentLater) notifyDrainComplete()
 }
 
+function retryLater() {
+  struggling = true
+  clearTimeout(retryTimer)
+  retryTimer = setTimeout(drainQueue, Math.min(FIRST_RETRY_MS * 2 ** failures, LAST_RETRY_MS))
+  failures++
+  notifyStatusChanged()
+}
+
+function retryNow() {
+  failures = 0
+  notifyQueueChanged()
+  drainQueue()
+}
+
+async function recordRefusal(entry: QueueEntry, reason: unknown) {
+  console.error(`The server refused a change (${entry.kind})`, reason)
+  const message = (reason as { message?: string } | null)?.message ?? String(reason)
+  refused = [...refused, { id: entry.id, kind: entry.kind, userId: entry.userId ?? savedUserId() ?? "", message }]
+  notifyStatusChanged()
+  await idbSet(REFUSED_KEY, refused)
+}
+
+export function subscribeSyncStatus(cb: () => void): () => void {
+  statusListeners.add(cb)
+  return () => { statusListeners.delete(cb) }
+}
+
+// Changes the server refused after the app had already moved on.
+export const getRefusedChanges = () => refused
+
+export async function dismissRefusedChanges(userId: string): Promise<void> {
+  refused = refused.filter((r) => r.userId !== userId)
+  notifyStatusChanged()
+  await idbSet(REFUSED_KEY, refused)
+}
+
+// Online, but the last few tries to send something didn't get through.
+export const isSyncStuck = () => failures > 1 && mine().length > 0
+
+export const isAllSent = () => mine().length === 0
+
+// How many of this user's changes the server doesn't have yet.
 export async function getQueueLength(): Promise<number> {
-  const q = await loadQueue()
-  return q.length
+  await loadQueue()
+  return mine().length
 }
 
 export function subscribeQueueLength(cb: (n: number) => void): () => void {
   queueListeners.add(cb)
   // Fire current value once on subscribe
-  loadQueue().then((q) => cb(q.length)).catch(() => {})
+  loadQueue().then(() => cb(mine().length)).catch(() => {})
   return () => { queueListeners.delete(cb) }
-}
-
-// Count of direct online writes currently in flight (see pendingWrites above).
-export function subscribePendingWrites(cb: (n: number) => void): () => void {
-  pendingWritesListeners.add(cb)
-  cb(pendingWrites)
-  return () => { pendingWritesListeners.delete(cb) }
 }
 
 // Subscribe to "the queue just finished draining" events. The data layer uses
@@ -564,21 +590,33 @@ export function onDrainComplete(cb: () => void): () => void {
   return () => { drainCompleteListeners.delete(cb) }
 }
 
+// Forget this user's unsent changes.
 export async function clearQueue(): Promise<void> {
-  memQueue = []
-  await persistQueue()
+  await loadQueue()
+  const gone = new Set(mine())
+  memQueue = memQueue!.filter((e) => !gone.has(e))
   notifyQueueChanged()
+  await persistQueue()
 }
 
-// Auto-drain on reconnect
-onNetworkChange((online) => {
-  if (online) drainQueue().catch(() => { /* ignore */ })
-})
+onNetworkChange((online) => { if (online) retryNow() })
 
-// Drain on initial load in case a previous session left work pending.
 if (typeof window !== "undefined") {
+  idbGet<RefusedChange[]>(REFUSED_KEY).then((stored) => {
+    if (!stored?.length) return
+    refused = [...stored, ...refused]
+    notifyStatusChanged()
+  })
+  // Phones pause timers in the background, so a retry may be long overdue.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") retryNow()
+  })
+  // Signing in, or renewing a sign-in, can be what stored changes were waiting
+  // for. Supabase deadlocks if it's called from inside this callback.
+  supabase.auth.onAuthStateChange((event) => {
+    if (event !== "INITIAL_SESSION") setTimeout(retryNow, 0)
+  })
+  // Drain on initial load in case a previous session left work pending.
   // Defer past startup so we don't compete with first paint.
-  setTimeout(() => {
-    if (isOnline()) drainQueue().catch(() => { /* ignore */ })
-  }, 500)
+  setTimeout(drainQueue, 500)
 }

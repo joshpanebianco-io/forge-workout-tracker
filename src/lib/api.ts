@@ -1,5 +1,5 @@
 import * as React from "react"
-import { supabase } from "./supabase"
+import { savedUserId, supabase } from "./supabase"
 import { useAuth } from "./auth"
 import {
   addDays, startOfWeek, startOfMonth, startOfDay, localDayKey, localMonthKey, weekStreak,
@@ -13,7 +13,7 @@ import { beats, estimated1RM, targetsFrom, topSet, type ExerciseHistory, type Li
 import { MAX_SESSION_MIN, sessionDeadline } from "./session-limit"
 import { readCache, writeCache, dropUserCache } from "./cache"
 import {
-  runMutation, drainQueue, getQueueLength, subscribeQueueLength, subscribePendingWrites, onDrainComplete,
+  runMutation, drainQueue, getQueueLength, subscribeQueueLength, clearQueue, onDrainComplete,
 } from "./mutation-queue"
 import { isOnline } from "./network"
 import type {
@@ -208,9 +208,8 @@ function pulseRevalidation() {
 if (typeof window !== "undefined") {
   // Pulse revalidation every time the mutation queue finishes draining, so
   // mounted hooks refetch the freshly-synced server state instead of a
-  // pre-drain snapshot. This fires for ALL drain triggers — reconnect (the
-  // queue's own onNetworkChange handler), the cold-start replay, and a
-  // foreground write that flushed queued predecessors — not just reconnect.
+  // pre-drain snapshot. This fires for ALL drain triggers — reconnect, a
+  // retry, the cold-start replay — not just reconnect.
   // Waiting for the drain (rather than a fixed delay) means the refetch never
   // races ahead of the writes it's meant to observe.
   onDrainComplete(() => pulseRevalidation())
@@ -222,17 +221,14 @@ if (typeof window !== "undefined") {
 // — otherwise a fetcher can race the queue and return a stale "row doesn't
 // exist yet" response that overwrites the optimistic cache patch.
 let currentQueueLen = 0
-let currentPendingWrites = 0
 if (typeof window !== "undefined") {
   subscribeQueueLength((n) => {
     if (n !== currentQueueLen) mutationSeq++
     currentQueueLen = n
   })
-  subscribePendingWrites((n) => {
-    if (n !== currentPendingWrites) mutationSeq++
-    currentPendingWrites = n
-  })
 }
+
+const SKIPPED: unique symbol = Symbol("skipped")
 
 function useRevalidationEpoch() {
   const [, set] = React.useState(revalidateEpoch)
@@ -334,22 +330,17 @@ function useAsync<T>(
     // Don't run the fetcher when:
     //  (a) we're offline — the Workbox cache (or a raw fetch error) would
     //      otherwise overwrite optimistic patches; or
-    //  (b) we have local data already AND there are queued writes pending —
-    //      the server doesn't have them yet, so a fetch would return a
-    //      pre-write snapshot (e.g. an offline-finished workout looks like
-    //      "not found", `null` overwrites the optimistic Workout, and the
-    //      detail sheet gets stuck on its loading state). pulseRevalidation
-    //      fires once the queue drains, re-runs this effect, and lets the
-    //      fetcher pick up the now-synced server state.
-    //  (c) a direct online write is mid-round-trip — a fetch that starts now
-    //      could return a pre-write snapshot and clobber the optimistic value
-    //      we just applied (e.g. a tab remount racing a set toggle). The
-    //      optimistic cache is already correct, so skipping the fetch is safe.
-    //  (d) what we have was fetched moments ago and nothing has changed since.
+    //  (b) we have local data already AND there are writes the server doesn't
+    //      have yet, waiting or on their way. A fetch could return a pre-write
+    //      snapshot (e.g. an offline-finished workout looks like "not found",
+    //      `null` overwrites the optimistic Workout, and the detail sheet gets
+    //      stuck on its loading state). The optimistic cache is already
+    //      correct, and pulseRevalidation re-runs this effect once writes that
+    //      had to wait have been sent.
+    //  (c) what we have was fetched moments ago and nothing has changed since.
     //      An explicit refetch() always goes through.
     const fresh = memHit !== undefined && !forced && fetchKey !== null && isFresh(fetchKey)
-    const queueBlocked =
-      memHit !== undefined && (currentQueueLen > 0 || currentPendingWrites > 0)
+    const queueBlocked = memHit !== undefined && currentQueueLen > 0
     if (!isOnline() || queueBlocked || fresh) {
       // Leave networkSettled false: no network result is coming, so the IDB
       // hydrate above is the only source of data on an offline cold start.
@@ -373,10 +364,22 @@ function useAsync<T>(
     }
 
     const patchSeq = cacheEnabled ? cachePatchSeq.get(cacheKey!) : undefined
-    const startSeq = mutationSeq
-    sharedFetch(fetchKey, fetcher)
+    let startSeq = mutationSeq
+    // Just launched with changes still to send: as in (b), what we saved is
+    // newer than what the server has.
+    const savedCopyIsNewer = async () =>
+      cacheEnabled && memHit === undefined
+      && (await getQueueLength()) > 0
+      && (await readCache<T>(userId, cacheKey!)) !== undefined
+      && (await drainQueue(), await getQueueLength()) > 0
+    savedCopyIsNewer()
+      .then<T | typeof SKIPPED>((newer) => {
+        if (newer || cancelled) return SKIPPED
+        startSeq = mutationSeq
+        return sharedFetch(fetchKey, fetcher)
+      })
       .then((d) => {
-        if (cancelled) return
+        if (cancelled || d === SKIPPED) return
         // Only a successful load outranks the saved copy; a failed one leaves
         // it free to show.
         networkSettled = true
@@ -486,6 +489,20 @@ export async function ensureExercisesCached(userId: string): Promise<void> {
 // Name, muscle and equipment for the given exercises. Served from cache when
 // it covers them all; otherwise asks the server, so an optimistic workout is
 // never built from placeholder names while the real ones are a request away.
+const LOOKUP_LIMIT_MS = 4_000
+
+// For lookups someone is waiting on. On a weak connection, what was saved from
+// before beats a long wait for the latest.
+function inTime<T>(lookup: PromiseLike<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Took too long")), LOOKUP_LIMIT_MS)
+    lookup.then(
+      (v) => { clearTimeout(timer); resolve(v) },
+      (e) => { clearTimeout(timer); reject(e) },
+    )
+  })
+}
+
 async function resolveExercises(
   userId: string | null,
   exerciseIds: string[],
@@ -493,7 +510,7 @@ async function resolveExercises(
   const byId = new Map((await readExercises(userId) ?? []).map((e) => [e.id, e]))
   if (isOnline() && exerciseIds.some((id) => !byId.has(id))) {
     try {
-      const fresh = await sharedFetch(`${userId ?? "_"}:exercises`, () => fetchExercises(userId))
+      const fresh = await inTime(sharedFetch(`${userId ?? "_"}:exercises`, () => fetchExercises(userId)))
       for (const e of fresh) byId.set(e.id, e)
     } catch { /* fall through to whatever is cached */ }
   }
@@ -1415,16 +1432,6 @@ async function patchWorkoutInAllCaches(
   }
 }
 
-// Best-effort: many mutation entry points don't have direct access to the
-// current user id without going through useAuth (which is a React hook). For
-// helpers called from non-hook code, we extract the user from the session
-// the supabase client already holds, so the cache patch lands under the
-// correct namespace even when the call site doesn't pass it explicitly.
-async function activeUserId(): Promise<string | null> {
-  const { data } = await supabase.auth.getSession()
-  return data.session?.user.id ?? null
-}
-
 // Snapshot of the current "active" workout cache (mem, falling back to IDB).
 // Captured before an optimistic patch so it can be restored verbatim if the
 // mutation is rejected — patchActiveWorkout builds new objects immutably, so
@@ -1438,7 +1445,7 @@ async function readActive(userId: string | null): Promise<Workout | null> {
 }
 
 export async function toggleSetDone(setId: string, done: boolean) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   const before = await readActive(userId)
   await patchSetInActive(userId, setId, (s) => ({ ...s, done }))
   try {
@@ -1471,7 +1478,7 @@ export async function addSet(
 
 // Also puts back a deleted set, ticked state and all.
 export async function insertSet(workoutExerciseId: string, set: SetEntry) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   await patchActiveWorkout(userId, (w) => ({
     ...w, exercises: withSet(w.exercises, workoutExerciseId, set),
   }))
@@ -1511,7 +1518,7 @@ export async function finishWorkout(
   durationMin: number,
   opts: { endedAt?: string; onlyIfOpen?: boolean } = {},
 ) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
 
   // Snapshot the active workout's full state BEFORE we clear "active". We
   // need its exercises/sets to populate the weekly + recent caches so the
@@ -1615,7 +1622,7 @@ export function autoCloseWorkout(workout: Workout): Promise<Workout | null> {
 }
 
 async function closeAtLimit(workout: Workout): Promise<Workout | null> {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   // This device's copy may be stale, so ask the server first. Flush queued
   // writes before asking — they may include this very workout's start or finish.
   if (isOnline()) await drainQueue()
@@ -1800,6 +1807,7 @@ export async function clearMyData(userId: string) {
     const { error } = await supabase.from(t).delete().eq("user_id", userId)
     if (error) throw error
   }
+  await clearQueue()
   // Wipe local mirror so the cached lists/active workout don't briefly
   // reappear on the next launch before revalidation kicks in.
   clearMemoryCache()
@@ -1829,7 +1837,7 @@ export function withRoutineOrder(exercises: Routine["exercises"], exerciseIds: s
 }
 
 export async function reorderExercises(workoutId: string, ordered: ExerciseLog[]) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   const before = await readActive(userId)
   const positions = new Map(ordered.map((l) => [l.id, l.position]))
   await patchActiveWorkout(userId, (w) => w.id === workoutId ? {
@@ -1866,7 +1874,7 @@ export function withSetUpdates(logs: ExerciseLog[], updates: SetUpdate[]): Exerc
 }
 
 export async function updateSets(updates: SetUpdate[]) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   const before = await readActive(userId)
   await patchActiveWorkout(userId, (w) => ({ ...w, exercises: withSetUpdates(w.exercises, updates) }))
   try {
@@ -1888,7 +1896,7 @@ export async function updateSets(updates: SetUpdate[]) {
 }
 
 export async function deleteSet(setId: string) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   const before = await readActive(userId)
   await patchActiveWorkout(userId, (w) => ({ ...w, exercises: withoutSet(w.exercises, setId) }))
   try {
@@ -1909,7 +1917,7 @@ export async function addExerciseToWorkout(
 ): Promise<{ workoutExerciseId: string; sets: SetEntry[] }> {
   const workoutExerciseId = crypto.randomUUID()
 
-  const userId = await activeUserId()
+  const userId = savedUserId()
   // Prefill via the cached wrapper: server-fresh when online, falls back to
   // cached last-session values when offline. Empty map → zero prefill.
   const [lastByExercise, bestByExercise, exerciseFor] = await Promise.all([
@@ -1964,7 +1972,7 @@ export async function addExerciseToWorkout(
 }
 
 export async function removeExerciseFromWorkout(workoutExerciseId: string) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   const before = await readActive(userId)
   await patchActiveWorkout(userId, (w) => ({
     ...w,
@@ -1979,7 +1987,7 @@ export async function removeExerciseFromWorkout(workoutExerciseId: string) {
 }
 
 export async function discardWorkout(workoutId: string) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   await patchWorkoutInAllCaches(userId, workoutId, () => null)
   await runMutation("discardWorkout", { workoutId })
 }
@@ -1987,7 +1995,7 @@ export async function discardWorkout(workoutId: string) {
 export async function updateWorkoutTitle(workoutId: string, title: string) {
   const trimmed = title.trim()
   if (!trimmed) throw new Error("Title required")
-  const userId = await activeUserId()
+  const userId = savedUserId()
   await patchWorkoutInAllCaches(userId, workoutId, (w) => ({ ...w, title: trimmed }))
   await runMutation("updateWorkoutTitle", { workoutId, title: trimmed })
 }
@@ -2017,7 +2025,7 @@ export async function createExercise(
 }
 
 export async function deleteExercise(exerciseId: string) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   const before = await readExercises(userId)
   await patchCache<Exercise[]>(userId, "exercises", (prev) =>
     (prev ?? []).filter((e) => e.id !== exerciseId),
@@ -2132,7 +2140,7 @@ export async function createRoutine(userId: string, draft: RoutineDraft) {
 }
 
 export async function updateRoutine(routineId: string, draft: RoutineDraft) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   await patchCache<Routine[]>(userId, "routines", (prev) =>
     (prev ?? []).map((r) =>
       r.id === routineId
@@ -2169,7 +2177,7 @@ export async function updateRoutine(routineId: string, draft: RoutineDraft) {
 }
 
 export async function deleteRoutine(routineId: string) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   await patchCache<Routine[]>(userId, "routines", (prev) =>
     (prev ?? []).filter((r) => r.id !== routineId),
   )
@@ -2177,7 +2185,7 @@ export async function deleteRoutine(routineId: string) {
 }
 
 export async function reorderRoutines(orderedIds: string[]) {
-  const userId = await activeUserId()
+  const userId = savedUserId()
   await patchCache<Routine[]>(userId, "routines", (prev) => {
     if (!prev) return []
     const byId = new Map(prev.map((r) => [r.id, r]))
@@ -2231,7 +2239,7 @@ async function getLastByExercise(
     // Fail straight to the cache: supabase-js retries a failed read with
     // backoff, which would leave an offline Start spinning for ~7 seconds.
     if (!isOnline()) throw new Error("offline")
-    const fresh = await fetchLastSessionSetsByExercise(exerciseIds, excludeWorkoutId)
+    const fresh = await inTime(fetchLastSessionSetsByExercise(exerciseIds, excludeWorkoutId))
     // An empty list records that it was looked up and never trained, which is
     // different from not knowing.
     for (const id of exerciseIds) if (!fresh.has(id)) fresh.set(id, [])
@@ -2313,10 +2321,10 @@ async function getBestByExercise(
   const started = new Date(startedAt).getTime()
   try {
     if (!isOnline()) throw new Error("offline")
-    const { data, error } = await supabase
+    const { data, error } = await inTime(supabase
       .from("personal_records")
       .select("exercise_id, weight_kg, reps, achieved_at")
-      .in("exercise_id", exerciseIds)
+      .in("exercise_id", exerciseIds))
     if (error) throw error
     for (const id of exerciseIds) out.set(id, null)
     const setHere: string[] = []
@@ -2328,7 +2336,7 @@ async function getBestByExercise(
     // The record already comes from this workout (the app was reopened part-way
     // through it), so find the one it beat among the earlier sets.
     if (setHere.length > 0) {
-      const rows = await fetchAllRows((from, to) =>
+      const rows = await inTime(fetchAllRows((from, to) =>
         supabase
           .from("workout_exercises")
           .select("exercise_id, sets!inner ( weight_kg, reps )", { count: "exact" })
@@ -2337,7 +2345,7 @@ async function getBestByExercise(
           .eq("sets.done", true)
           .order("id")
           .range(from, to),
-      )
+      ))
       for (const row of rows) {
         const lifts = row.sets.map((s) => ({ weight: Number(s.weight_kg), reps: s.reps }))
         const top = topSet(lifts)
