@@ -1,15 +1,19 @@
 import * as React from "react"
-import { Sparkles } from "lucide-react"
 import { useRegisterSW } from "virtual:pwa-register/react"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
+import { UpdateDialog } from "@/components/UpdateDialog"
 import { APP_VERSION } from "@/lib/version"
 
-type Result = "available" | "updating" | "updated" | "up-to-date" | null
+type Result = "available" | "updating" | "finishing" | "updated" | "up-to-date" | null
 
 // The version an update was started from. The reload wipes everything else, so
-// this is how the new version knows to say that it worked.
+// this is how index.html knows to keep the pop-up on screen, and how the new
+// version knows to say that it worked.
 const UPDATING_FROM_KEY = "forge.updating-from"
 const RELOAD_FALLBACK_MS = 10_000
+// Long enough for the background to finish fading, so the reload can't cut it off.
+const FADE_MS = 300
+const FINISHING_MS = 700
 
 function justUpdated() {
   const from = window.localStorage.getItem(UPDATING_FROM_KEY)
@@ -35,7 +39,7 @@ export function useSwUpdate() {
 const AUTO_CHECK_MIN_INTERVAL_MS = 5 * 60 * 1000
 
 export function SwUpdateProvider({ children }: { children: React.ReactNode }) {
-  const [result, setResult] = React.useState<Result>(() => (justUpdated() ? "updated" : null))
+  const [result, setResult] = React.useState<Result>(() => (justUpdated() ? "finishing" : null))
   const [checking, setChecking] = React.useState(false)
   const regRef = React.useRef<ServiceWorkerRegistration | null>(null)
   const lastAutoCheckRef = React.useRef(0)
@@ -49,13 +53,20 @@ export function SwUpdateProvider({ children }: { children: React.ReactNode }) {
     },
   })
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     window.localStorage.removeItem(UPDATING_FROM_KEY)
+    document.getElementById("updating")?.remove()
   }, [])
+
+  React.useEffect(() => {
+    if (result !== "finishing") return
+    const timer = setTimeout(() => setResult("updated"), FINISHING_MS)
+    return () => clearTimeout(timer)
+  }, [result])
 
   // A check finishing late mustn't bring back the question already answered.
   const offerUpdate = React.useCallback(() => {
-    setResult((r) => (r === "updating" ? r : "available"))
+    setResult((r) => (r === "updating" || r === "finishing" ? r : "available"))
   }, [])
 
   React.useEffect(() => {
@@ -169,7 +180,7 @@ export function SwUpdateProvider({ children }: { children: React.ReactNode }) {
   const apply = () => {
     setResult("updating")
     window.localStorage.setItem(UPDATING_FROM_KEY, APP_VERSION)
-    updateServiceWorker(true)
+    setTimeout(() => updateServiceWorker(true), FADE_MS)
     // The plugin doesn't reload a page that was opened before any worker was
     // in charge of it, which would leave "Updating" up for good.
     setTimeout(() => window.location.reload(), RELOAD_FALLBACK_MS)
@@ -183,31 +194,13 @@ export function SwUpdateProvider({ children }: { children: React.ReactNode }) {
   return (
     <SwUpdateCtx.Provider value={{ result, checking, triggerCheck }}>
       {children}
-      <ConfirmDialog
-        open={result === "available" || result === "updating"}
-        onOpenChange={(o) => { if (!o) dismiss() }}
-        title={result === "updating" ? "Updating Forge" : "Update available"}
-        description={result === "updating"
-          ? "This only takes a moment."
-          : "A new version of Forge is ready. Reload to install it."}
-        confirmLabel="Reload now"
-        cancelLabel="Later"
-        tone="default"
-        busy={result === "updating"}
-        hideCancel={result === "updating"}
-        icon={<Sparkles className="h-6 w-6" />}
-        onConfirm={apply}
-      />
-      <ConfirmDialog
-        open={result === "updated"}
-        onOpenChange={(o) => { if (!o) dismiss() }}
-        title="Forge is updated"
-        description={`You're now on version ${APP_VERSION}.`}
-        confirmLabel="OK"
-        tone="info"
-        hideCancel
-        onConfirm={dismiss}
-      />
+      {result && result !== "up-to-date" && (
+        <UpdateDialog
+          stage={result === "finishing" ? "updating" : result}
+          onUpdate={apply}
+          onClose={dismiss}
+        />
+      )}
       <ConfirmDialog
         open={result === "up-to-date"}
         onOpenChange={(o) => { if (!o) dismiss() }}
