@@ -1906,9 +1906,8 @@ export async function addExerciseToWorkout(
   workoutId: string,
   exerciseId: string,
   position: number,
-): Promise<{ workoutExerciseId: string; initialSet: SetEntry }> {
+): Promise<{ workoutExerciseId: string; sets: SetEntry[] }> {
   const workoutExerciseId = crypto.randomUUID()
-  const initialSetId = crypto.randomUUID()
 
   const userId = await activeUserId()
   // Prefill via the cached wrapper: server-fresh when online, falls back to
@@ -1921,23 +1920,20 @@ export async function addExerciseToWorkout(
   await patchCache<HistoryRecord>(userId, historyKey(workoutId), (prev) => ({
     ...prev, ...toHistory([exerciseId], lastByExercise, bestByExercise),
   }))
-  const prefill = pickPrefillFor(1, lastByExercise.get(exerciseId))
+  const last = lastByExercise.get(exerciseId)
   const exercise = exerciseFor(exerciseId)
-  const initialSet: SetEntry = {
-    id: initialSetId,
-    setNumber: 1,
-    weight: prefill.weight,
-    reps: prefill.reps,
-    rest: prefill.rest ?? undefined,
-    done: false,
-  }
+  // As many sets as last time, or one to start from if it's new.
+  const sets = Array.from({ length: Math.max(1, last?.length ?? 0) }, (_, i): SetEntry => {
+    const { weight, reps, rest } = pickPrefillFor(i + 1, last)
+    return { id: crypto.randomUUID(), setNumber: i + 1, weight, reps, rest: rest ?? undefined, done: false }
+  })
   await patchActiveWorkout(userId, (w) =>
     w.id === workoutId
       ? {
           ...w,
           exercises: [
             ...w.exercises,
-            { id: workoutExerciseId, position, exercise, sets: [initialSet] },
+            { id: workoutExerciseId, position, exercise, sets },
           ],
         }
       : w,
@@ -1949,10 +1945,9 @@ export async function addExerciseToWorkout(
       workoutExerciseId,
       exerciseId,
       position,
-      initialSetId,
-      initialWeight: prefill.weight,
-      initialReps: prefill.reps,
-      initialRest: prefill.rest,
+      sets: sets.map(({ id, setNumber, weight, reps, rest }) => ({
+        id, setNumber, weight, reps, rest: rest ?? null,
+      })),
     })
   } catch (e) {
     // Roll back the optimistic append so a rejected insert (e.g. a
@@ -1965,7 +1960,7 @@ export async function addExerciseToWorkout(
     )
     throw e
   }
-  return { workoutExerciseId, initialSet }
+  return { workoutExerciseId, sets }
 }
 
 export async function removeExerciseFromWorkout(workoutExerciseId: string) {

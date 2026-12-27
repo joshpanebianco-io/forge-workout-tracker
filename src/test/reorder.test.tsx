@@ -79,6 +79,33 @@ it("can be undone, in the routine as well", async () => {
   expect(savedRoutine()).toEqual(ORIGINAL)
 })
 
+it("keeps an added exercise in the routine where it was dragged to", async () => {
+  await tap("Add exercise")
+  await userEvent.type(await screen.findByPlaceholderText(/Search/), "seated row")
+  await userEvent.click(await screen.findByText("Seated Row"))
+  await tap(/^Add 1/)
+  await screen.findByRole("button", { name: "Remove Seated Row" })
+  await tap("Reorder")
+  await moveUp("Seated Row", 2)
+  await tap("Done")
+  await settle()
+  const card = screen.getByRole("button", { name: "Remove Seated Row" }).closest<HTMLElement>(".overflow-hidden")!
+  await userEvent.click(card.querySelector('[aria-label="Mark set 1 done"]')!)
+  await userEvent.type(await screen.findByLabelText("Weight (kg)"), "50")
+  await userEvent.type(screen.getByLabelText("Reps"), "10")
+  await tap("Save and tick set 1")
+  await settle()
+  await tap("Finish workout")
+  await tap("Finish")
+  await screen.findByText("Workout saved")
+  await settle()
+  await tap("Keep Seated Row in Push Day")
+  await settle()
+  expect(backend.tables.routine_exercises
+    .sort((a, b) => Number(a.position) - Number(b.position)).map((r) => r.exercise_id))
+    .toEqual(["ex-bench", "ex-row", "ex-ohp", "ex-pushdown"])
+})
+
 it("keeps ticked sets, and lets you add an exercise afterwards", async () => {
   const bench = () => within(screen.getByRole("button", { name: "Remove Bench Press" }).parentElement!.parentElement!)
   await userEvent.click(bench().getAllByText("8")[0])

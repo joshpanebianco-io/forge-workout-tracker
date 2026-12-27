@@ -21,6 +21,7 @@ import { SetEditorSheet } from "@/components/SetEditorSheet"
 import { ReorderSheet } from "@/components/ReorderSheet"
 import { RoutinePreviewSheet } from "@/components/RoutinePreviewSheet"
 import { FinishSummary } from "@/components/FinishSummary"
+import { KeepInRoutine } from "@/components/KeepInRoutine"
 import { WorkoutTitleEditSheet } from "@/components/WorkoutTitleEditSheet"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import type { NavigateOptions, Tab } from "@/components/BottomNav"
@@ -61,7 +62,11 @@ export function Workout({ startRoutineId = null, onNavigate }: {
   const closePreview = React.useCallback(() => setPreviewId(null), [])
   const [starting, setStarting] = React.useState(startRoutineId)
   const [startError, setStartError] = React.useState<string | null>(null)
-  const [summary, setSummary] = React.useState<WorkoutSummary | null>(null)
+  const [finished, setFinished] = React.useState<{
+    summary: WorkoutSummary
+    routineId?: string
+    saved: boolean
+  } | null>(null)
   const [finishError, setFinishError] = React.useState<string | null>(null)
 
   const start = async (id: string, begin: () => Promise<unknown>) => {
@@ -89,9 +94,10 @@ export function Workout({ startRoutineId = null, onNavigate }: {
   // up before the save rather than after it.
   const finish = async (workoutId: string, result: WorkoutSummary) => {
     setFinishError(null)
-    setSummary(result)
+    setFinished({ summary: result, routineId: active?.routineId, saved: false })
     try {
       await finishWorkout(workoutId, result.minutes)
+      setFinished((f) => f && { ...f, saved: true })
       setActive(null)
     } catch (e) {
       setFinishError(errorMessage(e, "Couldn't save your workout."))
@@ -99,16 +105,26 @@ export function Workout({ startRoutineId = null, onNavigate }: {
     }
   }
 
-  if (summary) {
+  if (finished) {
+    const routine = routines.find((r) => r.id === finished.routineId)
     return (
       <FinishSummary
-        summary={summary}
+        summary={finished.summary}
         error={finishError}
         onDone={() => {
-          setSummary(null)
+          setFinished(null)
           if (!finishError) onNavigate?.("home")
         }}
-      />
+      >
+        {routine && !finishError && (
+          <KeepInRoutine
+            routine={routine}
+            summary={finished.summary}
+            saved={finished.saved}
+            onFailed={refetchRoutines}
+          />
+        )}
+      </FinishSummary>
     )
   }
 
@@ -513,14 +529,14 @@ function ActiveSession({
         position += 1
         const pos = position
         try {
-          const { workoutExerciseId, initialSet } = await addExerciseToWorkout(
+          const { workoutExerciseId, sets } = await addExerciseToWorkout(
             workout.id,
             ex.id,
             pos,
           )
           setLogs((cur) => [
             ...cur,
-            { id: workoutExerciseId, position: pos, exercise: ex, sets: [initialSet] },
+            { id: workoutExerciseId, position: pos, exercise: ex, sets },
           ])
         } catch (e) {
           console.error(e)

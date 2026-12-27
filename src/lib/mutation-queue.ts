@@ -234,15 +234,21 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
           position: payload.position,
         })
       throwUnlessReplayed(weErr)
-      const { error: sErr } = await supabase.from("sets").insert({
-        id: payload.initialSetId,
+      // Entries queued offline before 1.1.36 hold a single set.
+      const sets: { id: string; setNumber: number; weight: number; reps: number; rest: number | null }[] =
+        payload.sets ?? [{
+          id: payload.initialSetId, setNumber: 1,
+          weight: payload.initialWeight, reps: payload.initialReps, rest: payload.initialRest,
+        }]
+      const { error: sErr } = await supabase.from("sets").insert(sets.map((s) => ({
+        id: s.id,
         workout_exercise_id: payload.workoutExerciseId,
-        set_number: 1,
-        weight_kg: payload.initialWeight,
-        reps: payload.initialReps,
-        rest_seconds: payload.initialRest,
+        set_number: s.setNumber,
+        weight_kg: s.weight,
+        reps: s.reps,
+        rest_seconds: s.rest,
         done: false,
-      })
+      })))
       throwUnlessReplayed(sErr)
       return
     }

@@ -6,10 +6,11 @@ import { Card } from "@/components/ui/card"
 import { fmtLift, type WorkoutSummary } from "@/lib/lifts"
 import { plural } from "@/lib/utils"
 
-export function FinishSummary({ summary, error, onDone }: {
+export function FinishSummary({ summary, error, onDone, children }: {
   summary: WorkoutSummary
   error: string | null
   onDone: () => void
+  children?: React.ReactNode
 }) {
   const { title, minutes, sets, reps, exercises, records, incomplete } = summary
   return (
@@ -54,6 +55,8 @@ export function FinishSummary({ summary, error, onDone }: {
             </p>
           )}
         </Section>
+
+        {children}
 
         {exercises.length > 0 && (
           <Section title="What you did">
