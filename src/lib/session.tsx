@@ -56,6 +56,7 @@ type SessionContextValue = {
   collapsed: Record<string, boolean>
   syncWorkout: (workoutId: string | null, knownExerciseIds: string[]) => void
   startRest: (seconds: number) => void
+  adjustRest: (deltaSeconds: number) => void
   clearRest: () => void
   toggleCollapsed: (id: string) => void
   setCollapsed: (id: string, value: boolean) => void
@@ -174,6 +175,17 @@ export function WorkoutSessionProvider({ children }: { children: React.ReactNode
     }))
   }, [])
 
+  const adjustRest = React.useCallback((deltaSeconds: number) => {
+    setState((s) => {
+      if (s.restEndsAt == null) return s
+      const restEndsAt = s.restEndsAt + deltaSeconds * 1000
+      if (restEndsAt <= Date.now()) {
+        return { ...s, restEndsAt: null, restDurationMs: null, restNotified: true }
+      }
+      return { ...s, restEndsAt, restDurationMs: (s.restDurationMs ?? 0) + deltaSeconds * 1000 }
+    })
+  }, [])
+
   const clearRest = React.useCallback(() => {
     setState((s) => ({
       ...s,
@@ -202,8 +214,8 @@ export function WorkoutSessionProvider({ children }: { children: React.ReactNode
     restEndsAt: state.restEndsAt,
     restDurationMs: state.restDurationMs,
     collapsed: state.collapsed,
-    syncWorkout, startRest, clearRest, toggleCollapsed, setCollapsed,
-  }), [state, syncWorkout, startRest, clearRest, toggleCollapsed, setCollapsed])
+    syncWorkout, startRest, adjustRest, clearRest, toggleCollapsed, setCollapsed,
+  }), [state, syncWorkout, startRest, adjustRest, clearRest, toggleCollapsed, setCollapsed])
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>
 }

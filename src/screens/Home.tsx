@@ -1,5 +1,5 @@
 import * as React from "react"
-import { Flame, ChevronRight, Trophy, Plus, Loader2 } from "lucide-react"
+import { Flame, ChevronRight, Trophy, Plus, Pencil } from "lucide-react"
 import { ScreenHeader } from "@/components/ScreenHeader"
 import { Card } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -11,7 +11,7 @@ import {
 } from "@/lib/api"
 import { useTick } from "@/lib/session"
 import { WeekStatsGrid } from "@/components/WeekStatsGrid"
-import type { Tab } from "@/components/BottomNav"
+import type { NavigateOptions, Tab } from "@/components/BottomNav"
 import type { Routine } from "@/lib/types"
 import { fmtElapsed, plural } from "@/lib/utils"
 
@@ -36,7 +36,7 @@ function LiveDuration({ startedAt }: { startedAt: number }) {
 export function Home({
   onNavigate,
 }: {
-  onNavigate: (t: Tab, opts?: { statsTab?: string }) => void
+  onNavigate: (t: Tab, opts?: NavigateOptions) => void
 }) {
   const { data: stats } = useStats()
   const { data: profile } = useProfile()
@@ -48,8 +48,6 @@ export function Home({
     open: false, routine: null,
   })
   const [routineListOpen, setRoutineListOpen] = React.useState(false)
-
-  const visibleRoutines = routines
 
   const completedSets = todayWorkout?.exercises.reduce(
     (acc, e) => acc + e.sets.filter((s) => s.done).length, 0
@@ -98,67 +96,50 @@ export function Home({
         </Card>
       </div>
 
-      {/* Today's workout */}
-      <div className="px-5">
-        <div className="mb-2 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-muted-foreground">Today</h2>
-          {todayWorkout && progress < 100 && <Badge variant="default">IN PROGRESS</Badge>}
-        </div>
-        <Card className="p-0 overflow-hidden">
-          <div className="p-5">
-            {workoutLoading ? (
-              <div className="flex items-center justify-center py-4">
-                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-              </div>
-            ) : todayWorkout ? (
-              <>
-                <div className="flex items-start justify-between">
-                  <div>
-                    <p className="text-xs font-semibold uppercase tracking-wider text-primary">
-                      {todayWorkout.title}
-                    </p>
-                    <h3 className="mt-1 font-display text-xl font-bold">
-                      {plural(todayWorkout.exercises.length, "exercise")} · {plural(totalSets, "set")}
-                    </h3>
-                  </div>
-                  <Button size="sm" onClick={() => onNavigate("workout")}>
-                    Continue <ChevronRight className="h-4 w-4" />
-                  </Button>
-                </div>
-                <div className="mt-4 flex items-center justify-between text-xs">
-                  <span className="text-muted-foreground">
-                    {completedSets} of {plural(totalSets, "set")} · <span className="num"><LiveDuration startedAt={new Date(todayWorkout.date).getTime()} /></span>
-                  </span>
-                  <span className="num font-semibold text-foreground">{progress}%</span>
-                </div>
-                <Progress value={progress} className="mt-2" />
-              </>
-            ) : (
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    No active session
-                  </p>
-                  <h3 className="mt-1 font-display text-lg font-bold">Start a workout</h3>
-                </div>
-                <Button size="sm" onClick={() => onNavigate("workout")}>
-                  Start <ChevronRight className="h-4 w-4" />
-                </Button>
-              </div>
-            )}
+      {todayWorkout ? (
+        <div className="px-5">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-muted-foreground">Today</h2>
+            {progress < 100 && <Badge variant="default">IN PROGRESS</Badge>}
           </div>
-        </Card>
-      </div>
-
-      {/* Quick stats */}
-      <div className="px-5">
-        <h2 className="mb-2 text-sm font-semibold text-muted-foreground">This week</h2>
-        <WeekStatsGrid
-          thisWeek={stats.thisWeek}
-          lastWeek={stats.lastWeek}
-          onTileClick={() => onNavigate("stats", { statsTab: "overview" })}
-        />
-      </div>
+          <Card className="overflow-hidden p-5">
+            <div className="flex items-start justify-between">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wider text-primary">
+                  {todayWorkout.title}
+                </p>
+                <h3 className="mt-1 font-display text-xl font-bold">
+                  {plural(todayWorkout.exercises.length, "exercise")} · {plural(totalSets, "set")}
+                </h3>
+              </div>
+              <Button size="sm" onClick={() => onNavigate("workout")}>
+                Continue <ChevronRight className="h-4 w-4" />
+              </Button>
+            </div>
+            <div className="mt-4 flex items-center justify-between text-xs">
+              <span className="text-muted-foreground">
+                {completedSets} of {plural(totalSets, "set")} · <span className="num"><LiveDuration startedAt={new Date(todayWorkout.date).getTime()} /></span>
+              </span>
+              <span className="num font-semibold text-foreground">{progress}%</span>
+            </div>
+            <Progress value={progress} className="mt-2" />
+          </Card>
+        </div>
+      ) : !workoutLoading && routines.length === 0 && (
+        <div className="px-5">
+          <Card className="flex items-center justify-between p-5">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                No active session
+              </p>
+              <h3 className="mt-1 font-display text-lg font-bold">Start a workout</h3>
+            </div>
+            <Button size="sm" onClick={() => onNavigate("workout")}>
+              Start <ChevronRight className="h-4 w-4" />
+            </Button>
+          </Card>
+        </div>
+      )}
 
       {/* Routines */}
       <div className="px-5">
@@ -174,28 +155,37 @@ export function Home({
           )}
         </div>
         <div className="grid grid-cols-2 gap-3">
-          {visibleRoutines.map((r) => (
-            <button
-              key={r.id}
-              onClick={() => setRoutineSheet({ open: true, routine: r })}
-              className="text-left"
-            >
-              <Card className="relative h-full overflow-hidden p-0">
-                <div className={`h-1.5 w-full bg-gradient-to-r ${r.color}`} />
-                <div className="p-4">
-                  <h3 className="font-display text-base font-bold leading-tight line-clamp-1">{r.name}</h3>
-                  <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">
-                    {r.description || `${r.exercises.length} exercises`}
-                  </p>
-                  <div className="mt-3 flex items-center justify-between gap-2">
-                    <span className="text-[10px] uppercase tracking-wider text-muted-foreground line-clamp-1">
-                      {r.exercises.length} ex {r.schedule && `· ${r.schedule}`}
-                    </span>
-                    <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-                  </div>
+          {routines.map((r) => (
+            <Card key={r.id} className="flex flex-col overflow-hidden p-0">
+              <div className={`h-1.5 w-full bg-gradient-to-r ${r.color}`} />
+              <div className="flex flex-1 flex-col p-4 pb-3">
+                <h3 className="font-display text-base font-bold leading-tight line-clamp-1">{r.name}</h3>
+                <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
+                  {r.description || plural(r.exercises.length, "exercise")}
+                </p>
+                <p className="mt-1.5 line-clamp-1 text-[10px] uppercase tracking-wider text-muted-foreground">
+                  {r.exercises.length} ex {r.schedule && `· ${r.schedule}`}
+                </p>
+                <div className="-mr-1.5 mt-auto flex items-center justify-between pt-2.5">
+                  <Button
+                    size="pill"
+                    className="relative px-4 after:absolute after:-inset-1.5 after:content-['']"
+                    aria-label={`Start ${r.name}`}
+                    disabled={!!todayWorkout}
+                    onClick={() => onNavigate("workout", { startRoutineId: r.id })}
+                  >
+                    Start
+                  </Button>
+                  <button
+                    onClick={() => setRoutineSheet({ open: true, routine: r })}
+                    aria-label={`Edit ${r.name}`}
+                    className="flex h-10 w-10 items-center justify-center rounded-xl text-muted-foreground hover:bg-secondary"
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
                 </div>
-              </Card>
-            </button>
+              </div>
+            </Card>
           ))}
           <button
             onClick={() => setRoutineSheet({ open: true, routine: null })}
@@ -205,6 +195,16 @@ export function Home({
             <span className="text-xs font-semibold">New routine</span>
           </button>
         </div>
+      </div>
+
+      {/* Quick stats */}
+      <div className="px-5">
+        <h2 className="mb-2 text-sm font-semibold text-muted-foreground">This week</h2>
+        <WeekStatsGrid
+          thisWeek={stats.thisWeek}
+          lastWeek={stats.lastWeek}
+          onTileClick={() => onNavigate("stats", { statsTab: "overview" })}
+        />
       </div>
 
       {/* Recent PRs */}

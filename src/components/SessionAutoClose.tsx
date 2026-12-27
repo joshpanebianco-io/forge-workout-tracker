@@ -5,7 +5,7 @@ import { useActiveWorkout, autoCloseWorkout, discardWorkout } from "@/lib/api"
 import { useWorkoutSession } from "@/lib/session"
 import { sessionDeadline } from "@/lib/session-limit"
 import type { Workout } from "@/lib/types"
-import { plural } from "@/lib/utils"
+import { errorMessage, plural } from "@/lib/utils"
 
 // Saves a workout left open past the time limit and tells the user it did.
 // Mounted once for the whole signed-in app so it works from any tab.
@@ -93,7 +93,7 @@ export function SessionAutoClose() {
           await discardWorkout(closed.id)
           dismiss()
         } catch (e) {
-          setError(e instanceof Error ? e.message : "Failed to delete")
+          setError(errorMessage(e, "Failed to delete"))
         } finally {
           setDeleting(false)
         }

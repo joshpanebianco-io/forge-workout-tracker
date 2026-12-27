@@ -26,6 +26,7 @@ const MAX_ATTEMPTS = 5
 export type MutationKind =
   | "toggleSetDone"
   | "updateSet"
+  | "updateSets"
   | "deleteSet"
   | "addSet"
   | "finishWorkout"
@@ -44,6 +45,8 @@ export type MutationKind =
   | "reorderRoutines"
   | "startEmptyWorkout"
   | "startWorkoutFromRoutine"
+
+type SetRowPatch = { weight_kg?: number; reps?: number; rest_seconds?: number | null; done?: boolean }
 
 type QueueEntry = {
   id: string
@@ -154,6 +157,15 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
       if (error) throw error
       return
     }
+    case "updateSets": {
+      const updates = payload.updates as { ids: string[]; patch: SetRowPatch }[]
+      for (const { ids, patch } of updates) {
+        const { error } = await supabase.from("sets").update(patch).in("id", ids)
+        if (error) throw error
+      }
+      return
+    }
+    // No longer created, but a device may still have some queued from before.
     case "updateSet": {
       const { error } = await supabase
         .from("sets")
@@ -178,7 +190,7 @@ async function executeMutation(kind: MutationKind, payload: any): Promise<void> 
         weight_kg: payload.weight,
         reps: payload.reps,
         rest_seconds: payload.rest,
-        done: false,
+        done: payload.done ?? false,
       })
       throwUnlessReplayed(error)
       return

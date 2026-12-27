@@ -3,6 +3,7 @@ import { Home, Dumbbell, History, BarChart3, User } from "lucide-react"
 import { cn } from "@/lib/utils"
 
 export type Tab = "home" | "workout" | "history" | "stats" | "profile"
+export type NavigateOptions = { statsTab?: string; startRoutineId?: string }
 
 const items: { id: Tab; label: string; icon: LucideIcon }[] = [
   { id: "home", label: "Home", icon: Home },

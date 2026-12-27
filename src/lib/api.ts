@@ -4,6 +4,7 @@ import { useAuth } from "./auth"
 import {
   addDays, startOfWeek, startOfMonth, startOfDay, localDayKey, localMonthKey, weekStreak,
 } from "./utils"
+import { beats, estimated1RM, topSet, type ExerciseHistory, type Lift } from "./lifts"
 import { MAX_SESSION_MIN, sessionDeadline } from "./session-limit"
 import { readCache, writeCache, dropUserCache } from "./cache"
 import {
@@ -970,16 +971,6 @@ export type ProgressPoint = {
   totalSets: number
 }
 
-function estimated1RM(weight: number, reps: number) {
-  if (weight <= 0 || reps <= 0) return 0
-  if (reps === 1) return weight
-  // Brzycki — more conservative than Epley for low-to-mid reps.
-  if (reps <= 10) return (weight * 36) / (37 - reps)
-  // Above 10 reps, Brzycki's denominator drives the estimate too high; fall
-  // back to Epley which is more conservative in that range.
-  return weight * (1 + reps / 30)
-}
-
 export function useExerciseProgress(exerciseId: string | null) {
   const { user } = useAuth()
   return useAsync<ProgressPoint[]>(async () => {
@@ -1483,39 +1474,53 @@ export async function addSet(
   prev: { weight: number; reps: number; rest?: number } | null,
   setNumber: number,
 ): Promise<SetEntry> {
-  const id = crypto.randomUUID()
-  const weight = prev?.weight ?? 0
-  const reps = prev?.reps ?? 8
-  const rest = prev?.rest ?? null
-  const userId = await activeUserId()
   const newSet: SetEntry = {
-    id, setNumber, weight, reps, rest: rest ?? undefined, done: false,
+    id: crypto.randomUUID(),
+    setNumber,
+    weight: prev?.weight ?? 0,
+    reps: prev?.reps ?? 8,
+    rest: prev?.rest,
+    done: false,
   }
+  await insertSet(workoutExerciseId, newSet)
+  return newSet
+}
+
+// Also puts back a deleted set, ticked state and all.
+export async function insertSet(workoutExerciseId: string, set: SetEntry) {
+  const userId = await activeUserId()
   await patchActiveWorkout(userId, (w) => ({
-    ...w,
-    exercises: w.exercises.map((e) =>
-      e.id === workoutExerciseId ? { ...e, sets: [...e.sets, newSet] } : e,
-    ),
+    ...w, exercises: withSet(w.exercises, workoutExerciseId, set),
   }))
   try {
     await runMutation("addSet", {
-      id, workoutExerciseId, setNumber, weight, reps, rest,
+      id: set.id,
+      workoutExerciseId,
+      setNumber: set.setNumber,
+      weight: set.weight,
+      reps: set.reps,
+      rest: set.rest ?? null,
+      done: set.done,
     })
   } catch (e) {
     // Roll back the optimistic patch so a rejected insert (e.g. a constraint
     // violation) doesn't leave a phantom set in the mem+IDB cache that would
     // resurface as the source of truth on the next tab remount.
     await patchActiveWorkout(userId, (w) => ({
-      ...w,
-      exercises: w.exercises.map((e) =>
-        e.id === workoutExerciseId
-          ? { ...e, sets: e.sets.filter((s) => s.id !== id) }
-          : e,
-      ),
+      ...w, exercises: withoutSet(w.exercises, set.id),
     }))
     throw e
   }
-  return newSet
+}
+
+export function withSet(logs: ExerciseLog[], logId: string, set: SetEntry): ExerciseLog[] {
+  return logs.map((e) => e.id !== logId || e.sets.some((s) => s.id === set.id) ? e : {
+    ...e, sets: [...e.sets, set].sort((a, b) => a.setNumber - b.setNumber),
+  })
+}
+
+export function withoutSet(logs: ExerciseLog[], setId: string): ExerciseLog[] {
+  return logs.map((e) => ({ ...e, sets: e.sets.filter((s) => s.id !== setId) }))
 }
 
 export async function finishWorkout(
@@ -1696,8 +1701,9 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
   const workoutId = crypto.randomUUID()
   const startedAt = new Date().toISOString()
   const exerciseIds = routine.exercises.map((re) => re.exerciseId)
-  const [lastByExercise, exerciseFor] = await Promise.all([
+  const [lastByExercise, bestByExercise, exerciseFor] = await Promise.all([
     getLastByExercise(userId, exerciseIds, workoutId),
+    getBestByExercise(userId, exerciseIds, workoutId, startedAt),
     resolveExercises(userId, exerciseIds),
   ])
 
@@ -1716,6 +1722,7 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
   const weRows: WeRow[] = routine.exercises.map((re, i) => {
     const workoutExerciseId = crypto.randomUUID()
     const last = lastByExercise.get(re.exerciseId)
+    const targetReps = Number(re.targetReps.match(/\d+/)?.[0] ?? 0)
     const sets = Array.from({ length: re.sets }, (_, j) => {
       const setNumber = j + 1
       const prefill = pickPrefillFor(setNumber, last)
@@ -1723,7 +1730,7 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
         id: crypto.randomUUID(),
         setNumber,
         weight: prefill.weight,
-        reps: prefill.reps,
+        reps: last?.length ? prefill.reps : targetReps,
         rest: prefill.rest,
       }
     })
@@ -1751,6 +1758,8 @@ export async function startWorkoutFromRoutine(routineId: string, userId: string)
     exercises: syntheticExercises,
     routineId,
   }
+  await patchCache(userId, historyKey(workoutId), () =>
+    toHistory(exerciseIds, lastByExercise, bestByExercise))
   await patchCache<Workout | null>(userId, "active", () => synthetic)
   try {
     await runMutation("startWorkoutFromRoutine", {
@@ -1792,33 +1801,38 @@ export async function clearMyData(userId: string) {
 // ---------------------------------------------------------------------
 // set mutations
 // ---------------------------------------------------------------------
-export async function updateSet(
-  setId: string,
-  patch: {
-    weight?: number
-    reps?: number
-    rest?: number | null
-  }
-) {
-  const dbPatch: {
-    weight_kg?: number
-    reps?: number
-    rest_seconds?: number | null
-  } = {}
-  if (patch.weight !== undefined) dbPatch.weight_kg = patch.weight
-  if (patch.reps !== undefined) dbPatch.reps = patch.reps
-  if (patch.rest !== undefined) dbPatch.rest_seconds = patch.rest
+export type SetValues = { weight: number; reps: number; rest: number | null }
+export type SetUpdate = { ids: string[]; patch: Partial<SetValues> & { done?: boolean } }
 
+export function withSetUpdates(logs: ExerciseLog[], updates: SetUpdate[]): ExerciseLog[] {
+  return logs.map((e) => ({
+    ...e,
+    sets: e.sets.map((s) => updates.reduce((set, { ids, patch }) => ids.includes(s.id) ? {
+      ...set,
+      weight: patch.weight ?? set.weight,
+      reps: patch.reps ?? set.reps,
+      rest: patch.rest === undefined ? set.rest : (patch.rest ?? undefined),
+      done: patch.done ?? set.done,
+    } : set, s)),
+  }))
+}
+
+export async function updateSets(updates: SetUpdate[]) {
   const userId = await activeUserId()
   const before = await readActive(userId)
-  await patchSetInActive(userId, setId, (s) => ({
-    ...s,
-    weight: patch.weight ?? s.weight,
-    reps: patch.reps ?? s.reps,
-    rest: patch.rest === undefined ? s.rest : (patch.rest ?? undefined),
-  }))
+  await patchActiveWorkout(userId, (w) => ({ ...w, exercises: withSetUpdates(w.exercises, updates) }))
   try {
-    await runMutation("updateSet", { setId, patch: dbPatch })
+    await runMutation("updateSets", {
+      updates: updates.map(({ ids, patch }) => ({
+        ids,
+        patch: {
+          ...(patch.weight !== undefined && { weight_kg: patch.weight }),
+          ...(patch.reps !== undefined && { reps: patch.reps }),
+          ...(patch.rest !== undefined && { rest_seconds: patch.rest }),
+          ...(patch.done !== undefined && { done: patch.done }),
+        },
+      })),
+    })
   } catch (e) {
     await patchCache<Workout | null>(userId, "active", () => before)
     throw e
@@ -1828,13 +1842,7 @@ export async function updateSet(
 export async function deleteSet(setId: string) {
   const userId = await activeUserId()
   const before = await readActive(userId)
-  await patchActiveWorkout(userId, (w) => ({
-    ...w,
-    exercises: w.exercises.map((e) => ({
-      ...e,
-      sets: e.sets.filter((s) => s.id !== setId),
-    })),
-  }))
+  await patchActiveWorkout(userId, (w) => ({ ...w, exercises: withoutSet(w.exercises, setId) }))
   try {
     await runMutation("deleteSet", { setId })
   } catch (e) {
@@ -1857,10 +1865,14 @@ export async function addExerciseToWorkout(
   const userId = await activeUserId()
   // Prefill via the cached wrapper: server-fresh when online, falls back to
   // cached last-session values when offline. Empty map → zero prefill.
-  const [lastByExercise, exerciseFor] = await Promise.all([
+  const [lastByExercise, bestByExercise, exerciseFor] = await Promise.all([
     getLastByExercise(userId, [exerciseId], workoutId),
+    getBestByExercise(userId, [exerciseId], workoutId, (await readActive(userId))?.date ?? ""),
     resolveExercises(userId, [exerciseId]),
   ])
+  await patchCache<HistoryRecord>(userId, historyKey(workoutId), (prev) => ({
+    ...prev, ...toHistory([exerciseId], lastByExercise, bestByExercise),
+  }))
   const prefill = pickPrefillFor(1, lastByExercise.get(exerciseId))
   const exercise = exerciseFor(exerciseId)
   const initialSet: SetEntry = {
@@ -2177,6 +2189,9 @@ async function getLastByExercise(
     // backoff, which would leave an offline Start spinning for ~7 seconds.
     if (!isOnline()) throw new Error("offline")
     const fresh = await fetchLastSessionSetsByExercise(exerciseIds, excludeWorkoutId)
+    // An empty list records that it was looked up and never trained, which is
+    // different from not knowing.
+    for (const id of exerciseIds) if (!fresh.has(id)) fresh.set(id, [])
     const prior =
       (memCache.get(cacheKey) as Record<string, LastSessionSet[]> | undefined)
       ?? (await readCache<Record<string, LastSessionSet[]>>(userId, cacheKey))
@@ -2240,6 +2255,102 @@ async function fetchLastSessionSetsByExercise(
     missing = missing.filter((id) => !out.has(id))
   }
   return out
+}
+
+// Each exercise's best lift outside the given workout; `null` if there is none.
+// Exercises left out of the map couldn't be looked up.
+async function getBestByExercise(
+  userId: string | null,
+  exerciseIds: string[],
+  workoutId: string,
+  startedAt: string,
+): Promise<Map<string, Lift | null>> {
+  const out = new Map<string, Lift | null>()
+  if (exerciseIds.length === 0) return out
+  const started = new Date(startedAt).getTime()
+  try {
+    if (!isOnline()) throw new Error("offline")
+    const { data, error } = await supabase
+      .from("personal_records")
+      .select("exercise_id, weight_kg, reps, achieved_at")
+      .in("exercise_id", exerciseIds)
+    if (error) throw error
+    for (const id of exerciseIds) out.set(id, null)
+    const setHere: string[] = []
+    for (const { exercise_id, achieved_at, weight_kg, reps } of data) {
+      if (!exercise_id || !achieved_at) continue
+      if (new Date(achieved_at).getTime() === started) setHere.push(exercise_id)
+      else out.set(exercise_id, { weight: Number(weight_kg), reps: reps ?? 0 })
+    }
+    // The record already comes from this workout (the app was reopened part-way
+    // through it), so find the one it beat among the earlier sets.
+    if (setHere.length > 0) {
+      const rows = await fetchAllRows((from, to) =>
+        supabase
+          .from("workout_exercises")
+          .select("exercise_id, sets!inner ( weight_kg, reps )", { count: "exact" })
+          .in("exercise_id", setHere)
+          .neq("workout_id", workoutId)
+          .eq("sets.done", true)
+          .order("id")
+          .range(from, to),
+      )
+      for (const row of rows) {
+        const lifts = row.sets.map((s) => ({ weight: Number(s.weight_kg), reps: s.reps }))
+        const top = topSet(lifts)
+        if (top && beats(top, out.get(row.exercise_id) ?? null)) out.set(row.exercise_id, top)
+      }
+    }
+    return out
+  } catch {
+    const cached = (memCache.get("prs") as PR[] | undefined) ?? (await readCache<PR[]>(userId, "prs")) ?? []
+    out.clear()
+    for (const pr of cached) {
+      if (!exerciseIds.includes(pr.exerciseId) || new Date(pr.date).getTime() === started) continue
+      out.set(pr.exerciseId, { weight: pr.weight, reps: pr.reps })
+    }
+    return out
+  }
+}
+
+type HistoryRecord = Record<string, ExerciseHistory>
+
+const historyKey = (workoutId: string) => `before:${workoutId}`
+
+function toHistory(
+  exerciseIds: string[],
+  last: Map<string, LastSessionSet[]>,
+  best: Map<string, Lift | null>,
+): HistoryRecord {
+  const out: HistoryRecord = {}
+  for (const id of exerciseIds) {
+    const lastSets = last.get(id)
+    out[id] = {
+      last: lastSets && topSet(lastSets.map((s) => ({ weight: s.weight_kg, reps: s.reps }))),
+      best: best.get(id),
+    }
+  }
+  return out
+}
+
+// How each exercise stood before this workout. Normally saved when the workout
+// starts; only looked up here if it was started on another device.
+export function useExerciseHistory(workoutId: string, startedAt: string, exerciseIds: string[]) {
+  const { user } = useAuth()
+  const userId = user?.id ?? null
+  const cacheKey = historyKey(workoutId)
+  return useAsync<HistoryRecord>(async () => {
+    const known = (memCache.get(cacheKey) as HistoryRecord | undefined)
+      ?? (await readCache<HistoryRecord>(userId, cacheKey))
+      ?? {}
+    const missing = exerciseIds.filter((id) => known[id]?.last === undefined || known[id].best === undefined)
+    if (!userId || missing.length === 0) return known
+    const [last, best] = await Promise.all([
+      getLastByExercise(userId, missing, workoutId),
+      getBestByExercise(userId, missing, workoutId, startedAt),
+    ])
+    return { ...known, ...toHistory(missing, last, best) }
+  }, [userId, cacheKey, exerciseIds.join("|")], {}, { cacheKey, userId })
 }
 
 function pickPrefillFor(

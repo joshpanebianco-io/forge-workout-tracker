@@ -3,169 +3,109 @@ import { Loader2, Trash2 } from "lucide-react"
 import { Sheet } from "@/components/ui/sheet"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
-import { ConfirmDialog } from "@/components/ui/confirm-dialog"
-import { updateSet, deleteSet } from "@/lib/api"
+import type { SetValues } from "@/lib/api"
 import type { SetEntry } from "@/lib/types"
+import { errorMessage } from "@/lib/utils"
 
-export type SetPatch = {
-  weight: number
-  reps: number
-  rest: number | null
-}
+const asText = (n: number | undefined) => (n ? String(n) : "")
 
 export function SetEditorSheet({
-  set, exerciseName, onOpenChange, onPatched, onDeleted,
+  set, setNumber, exerciseName, alsoFills, onClose, onSave, onDelete,
 }: {
-  set: SetEntry | null
+  set: SetEntry
+  setNumber: number
   exerciseName: string
-  onOpenChange: (o: boolean) => void
-  onPatched: (setId: string, patch: SetPatch) => void
-  onDeleted: (setId: string) => void
+  // Numbers of the later sets that will take the same values.
+  alsoFills: number[]
+  onClose: () => void
+  onSave: (values: SetValues, tick: boolean) => Promise<void>
+  onDelete: () => void
 }) {
-  const open = set !== null
-  const [weight, setWeight] = React.useState("")
-  const [reps, setReps] = React.useState("")
-  const [rest, setRest] = React.useState("")
+  const [weight, setWeight] = React.useState(asText(set.weight))
+  const [reps, setReps] = React.useState(asText(set.reps))
+  const [rest, setRest] = React.useState(asText(set.rest))
   const [saving, setSaving] = React.useState(false)
-  const [deleting, setDeleting] = React.useState(false)
-  const [confirmDelete, setConfirmDelete] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
-  const [deleteError, setDeleteError] = React.useState<string | null>(null)
 
-  React.useEffect(() => {
-    if (!set) return
-    setWeight(set.weight ? String(set.weight) : "")
-    setReps(set.reps ? String(set.reps) : "")
-    setRest(set.rest ? String(set.rest) : "")
-    setError(null)
-  }, [set])
-
-  const save = async () => {
-    if (!set) return
+  const save = async (tick: boolean) => {
     setSaving(true)
     setError(null)
-    const patch: SetPatch = {
-      weight: Number(weight) || 0,
-      reps: Number(reps) || 0,
-      rest: rest ? Math.max(0, Math.round(Number(rest))) : null,
-    }
     try {
-      await updateSet(set.id, patch)
-      onPatched(set.id, patch)
-      onOpenChange(false)
-    } catch (e: any) {
-      setError(e?.message ?? "Failed to save")
-    } finally {
+      await onSave({
+        weight: Number(weight) || 0,
+        reps: Number(reps) || 0,
+        rest: rest ? Math.max(0, Math.round(Number(rest))) : null,
+      }, tick)
+      onClose()
+    } catch (e) {
+      setError(errorMessage(e, "Failed to save"))
       setSaving(false)
     }
   }
 
-  const doDelete = async () => {
-    if (!set) return
-    setDeleting(true)
-    setDeleteError(null)
-    const id = set.id
-    try {
-      await deleteSet(id)
-      setConfirmDelete(false)
-      onDeleted(id)
-      onOpenChange(false)
-    } catch (e: any) {
-      setDeleteError(e?.message ?? "Failed to delete")
-    } finally {
-      setDeleting(false)
-    }
-  }
-
-  const adjust = (
-    setter: React.Dispatch<React.SetStateAction<string>>,
-    delta: number,
-    min = 0,
-  ) => {
-    setter((cur) => {
-      const n = Math.max(min, (Number(cur) || 0) + delta)
-      return n % 1 === 0 ? String(n) : n.toFixed(1)
-    })
-  }
-
   return (
-    <Sheet open={open} onOpenChange={onOpenChange} title={exerciseName || "Edit set"}>
+    <Sheet open onOpenChange={(o) => { if (!o) onClose() }} title={`${exerciseName} · Set ${setNumber}`}>
       <div className="flex flex-col gap-4">
-        <FieldStepper
-          label="Weight (kg)"
-          value={weight}
-          onChange={setWeight}
-          onMinus={() => adjust(setWeight, -2.5)}
-          onPlus={() => adjust(setWeight, 2.5)}
-        />
-        <FieldStepper
-          label="Reps"
-          value={reps}
-          onChange={setReps}
-          onMinus={() => adjust(setReps, -1)}
-          onPlus={() => adjust(setReps, 1)}
-          integer
-        />
-        <FieldStepper
-          label="Rest (seconds, optional)"
-          value={rest}
-          onChange={setRest}
-          onMinus={() => adjust(setRest, -15)}
-          onPlus={() => adjust(setRest, 15)}
-          integer
-        />
+        <FieldStepper label="Weight (kg)" value={weight} onChange={setWeight} step={2.5} />
+        <FieldStepper label="Reps" value={reps} onChange={setReps} step={1} integer />
+        <FieldStepper label="Rest (seconds, optional)" value={rest} onChange={setRest} step={15} integer />
 
-        {error && <p className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p>}
+        {alsoFills.length > 0 && (
+          <p className="tint-blue rounded-lg px-3 py-2.5 text-sm">
+            Also fills {alsoFills.length === 1 ? "set" : "sets"} {listOf(alsoFills)}
+          </p>
+        )}
+        {error && <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p>}
 
         <div className="flex flex-col gap-2 pt-1">
-          <Button size="lg" onClick={save} disabled={saving}>
-            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
+          <Button size="lg" onClick={() => save(!set.done)} disabled={saving}>
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : set.done ? "Save" : `Save and tick set ${setNumber}`}
           </Button>
-          <Button variant="destructive" onClick={() => setConfirmDelete(true)} disabled={deleting}>
-            {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : (
-              <><Trash2 className="h-4 w-4" /> Delete set</>
+          <div className="flex gap-2">
+            {!set.done && (
+              <Button variant="secondary" className="flex-1 px-2" onClick={() => save(false)} disabled={saving}>
+                Save without ticking
+              </Button>
             )}
-          </Button>
+            <Button variant="destructive" className="flex-1 px-2" onClick={onDelete} disabled={saving}>
+              <Trash2 className="h-4 w-4" /> Delete set
+            </Button>
+          </div>
         </div>
       </div>
-
-      <ConfirmDialog
-        open={confirmDelete}
-        onOpenChange={(o) => { setConfirmDelete(o); if (!o) setDeleteError(null) }}
-        title="Delete this set?"
-        description="This set will be permanently removed from the workout."
-        confirmLabel="Delete"
-        busy={deleting}
-        error={deleteError}
-        onConfirm={doDelete}
-      />
     </Sheet>
   )
 }
 
+function listOf(numbers: number[]) {
+  if (numbers.length < 2) return numbers.join("")
+  return `${numbers.slice(0, -1).join(", ")} and ${numbers[numbers.length - 1]}`
+}
+
 function FieldStepper({
-  label, value, onChange, onMinus, onPlus, integer = false,
+  label, value, onChange, step, integer = false,
 }: {
   label: string
   value: string
-  onChange: (v: string) => void
-  onMinus: () => void
-  onPlus: () => void
+  onChange: React.Dispatch<React.SetStateAction<string>>
+  step: number
   integer?: boolean
 }) {
+  const id = React.useId()
+  const adjust = (delta: number) => onChange((cur) => {
+    const n = Math.max(0, (Number(cur) || 0) + delta)
+    return n % 1 === 0 ? String(n) : n.toFixed(1)
+  })
+  const button = "flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-secondary text-lg font-bold ring-inset-border hover:bg-secondary/70 active:scale-95"
   return (
     <div>
-      <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+      <label htmlFor={id} className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
         {label}
       </label>
       <div className="flex items-center gap-2">
-        <button
-          onClick={onMinus}
-          className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-secondary text-lg font-bold ring-inset-border hover:bg-secondary/70 active:scale-95"
-        >
-          −
-        </button>
+        <button onClick={() => adjust(-step)} aria-label={`Less: ${label}`} className={button}>−</button>
         <Input
+          id={id}
           type="number"
           inputMode="decimal"
           step={integer ? "1" : "0.5"}
@@ -173,12 +113,7 @@ function FieldStepper({
           onChange={(e) => onChange(e.target.value)}
           className="num h-12 flex-1 text-center text-xl font-bold"
         />
-        <button
-          onClick={onPlus}
-          className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-secondary text-lg font-bold ring-inset-border hover:bg-secondary/70 active:scale-95"
-        >
-          +
-        </button>
+        <button onClick={() => adjust(step)} aria-label={`More: ${label}`} className={button}>+</button>
       </div>
     </div>
   )

@@ -36,7 +36,7 @@ describe("auto-close at 2 hours", () => {
     expect(endOffset(backend)).toBe(TWO_HOURS)
     await userEvent.click(screen.getByText("OK"))
     expect(screen.queryByText("Workout auto-saved")).toBeNull()
-    expect(await screen.findByText("No active session")).toBeTruthy()
+    expect(screen.queryByText("Continue")).toBeNull()
   })
 
   it("closes the session on screen the moment it crosses 2 hours", async () => {
@@ -66,7 +66,7 @@ describe("auto-close at 2 hours", () => {
     const backend = openWorkout(minutesAgo(115))
     await launch((m) => <m.App />)
     await userEvent.click(await screen.findByText("Continue"))
-    expect((await screen.findByRole("status")).textContent).toMatch(/Auto-saves at 2 hours · 5 min left/)
+    expect((await screen.findByText(/Auto-saves/)).textContent).toMatch(/Auto-saves at 2 hours · 5 min left/)
     expect(screen.getByText(/^1:55:\d\d$/)).toBeTruthy()
     expect(row(backend).ended_at).toBeNull()
   })
@@ -76,7 +76,7 @@ describe("auto-close at 2 hours", () => {
     await launch((m) => <m.App />)
     await userEvent.click(await screen.findByText("Continue"))
     await screen.findByText("Finish workout")
-    expect(screen.queryByRole("status")).toBeNull()
+    expect(screen.queryByText(/Auto-saves/)).toBeNull()
   })
 
   it("closes offline and syncs the correct end time on reconnect", async () => {
@@ -107,7 +107,8 @@ describe("auto-close at 2 hours", () => {
     Object.assign(row(backend), { ended_at: minutesAgo(25), duration_min: 75 })
     jumpAhead(60)
     await launch((m) => <m.App />)
-    await screen.findByText("No active session")
+    await screen.findByText("Hey, Test.")
+    await waitFor(() => expect(screen.queryByText("Continue")).toBeNull())
     await settle()
     expect(screen.queryByText(/Workout auto-/)).toBeNull()
     expect(row(backend).duration_min).toBe(75)
@@ -122,7 +123,7 @@ describe("auto-close at 2 hours", () => {
     act(() => setOnline(false))
     await userEvent.click(screen.getByText("Finish workout"))
     await userEvent.click(screen.getByText("Finish"))
-    await screen.findByText("Pick a routine")
+    await screen.findByText("Workout saved")
     await settle()
     first.unmount()
 

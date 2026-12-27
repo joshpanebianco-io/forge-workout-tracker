@@ -91,7 +91,8 @@ it("explains why a workout couldn't start", async () => {
 it("finishes saving a start whose connection dropped halfway", async () => {
   await launch((m) => <m.App />)
   await openWorkoutTab()
-  await settle()
+  // Let the retry that runs half a second after launch go by first.
+  await settle(600)
   const respond = globalThis.fetch
   let dropped = false
   vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {

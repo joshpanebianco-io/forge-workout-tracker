@@ -3,7 +3,7 @@ import { Loader2 } from "lucide-react"
 import { AppShell } from "@/components/AppShell"
 import { RotatePrompt } from "@/components/RotatePrompt"
 import { SessionAutoClose } from "@/components/SessionAutoClose"
-import type { Tab } from "@/components/BottomNav"
+import type { NavigateOptions, Tab } from "@/components/BottomNav"
 import { Home } from "@/screens/Home"
 import { Workout } from "@/screens/Workout"
 import { useAuth } from "@/lib/auth"
@@ -36,6 +36,7 @@ function ScreenFallback() {
 export default function App() {
   const [tab, setTab] = useState<Tab>("home")
   const [statsInitTab, setStatsInitTab] = useState<string | null>(null)
+  const [routineToStart, setRoutineToStart] = useState<string | null>(null)
   const { session, loading } = useAuth()
   const userId = session?.user.id
 
@@ -43,9 +44,10 @@ export default function App() {
     if (userId) ensureExercisesCached(userId).catch(() => { /* retried next launch */ })
   }, [userId])
 
-  const navigate = (next: Tab, opts?: { statsTab?: string }) => {
+  const navigate = (next: Tab, opts?: NavigateOptions) => {
     setTab(next)
     setStatsInitTab(next === "stats" ? (opts?.statsTab ?? null) : null)
+    setRoutineToStart(next === "workout" ? (opts?.startRoutineId ?? null) : null)
   }
 
   if (loading) {
@@ -67,7 +69,7 @@ export default function App() {
         <AppShell active={tab} onChange={(t) => navigate(t)}>
           <SessionAutoClose />
           {tab === "home" && <Home onNavigate={navigate} />}
-          {tab === "workout" && <Workout />}
+          {tab === "workout" && <Workout startRoutineId={routineToStart} onNavigate={navigate} />}
           {tab === "history" && (
             <Suspense fallback={<ScreenFallback />}>
               <History />

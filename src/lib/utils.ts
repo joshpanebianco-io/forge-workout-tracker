@@ -18,6 +18,11 @@ export function fmtMinutes(min: number) {
   return r === 0 ? `${h}h` : `${h}h ${r}m`
 }
 
+// Rejected writes throw the server's plain error object, not an Error.
+export function errorMessage(e: unknown, fallback: string) {
+  return (e as { message?: string } | null)?.message || fallback
+}
+
 export function plural(n: number, noun: string) {
   return `${n} ${noun}${n === 1 ? "" : "s"}`
 }

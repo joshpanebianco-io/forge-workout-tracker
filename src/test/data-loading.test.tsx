@@ -71,7 +71,7 @@ describe("switching tabs", () => {
     await userEvent.click(screen.getByText("Push Day"))
     await userEvent.click(await screen.findByText("Finish workout"))
     await userEvent.click(screen.getByText("Finish"))
-    await screen.findByText("Pick a routine")
+    await screen.findByText("Workout saved")
     await settle()
     const before = backend.log.length
     await openTab("History", "Past sessions")

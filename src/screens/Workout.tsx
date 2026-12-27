@@ -1,6 +1,6 @@
 import * as React from "react"
 import {
-  Check, Plus, Timer, Trophy, Flame, X, ChevronDown, ChevronUp, Loader2, MoreVertical, Trash2,
+  Check, Plus, Timer, Trophy, Flame, ChevronDown, ChevronUp, Loader2, MoreVertical, Trash2,
   Pencil,
 } from "lucide-react"
 import { ScreenHeader } from "@/components/ScreenHeader"
@@ -8,17 +8,23 @@ import { Card } from "@/components/ui/card"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import {
-  useActiveWorkout, useRoutines, toggleSetDone, addSet, finishWorkout,
+  useActiveWorkout, useRoutines, useExerciseHistory, toggleSetDone, addSet, insertSet,
+  updateSets, withSet, withoutSet, withSetUpdates, finishWorkout,
   startWorkoutFromRoutine, startEmptyWorkout, addExerciseToWorkout,
   removeExerciseFromWorkout, discardWorkout, deleteSet,
+  type SetUpdate, type SetValues,
 } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
 import { ExercisePickerSheet } from "@/components/ExercisePickerSheet"
-import { SetEditorSheet, type SetPatch } from "@/components/SetEditorSheet"
+import { SetEditorSheet } from "@/components/SetEditorSheet"
+import { FinishSummary } from "@/components/FinishSummary"
 import { WorkoutTitleEditSheet } from "@/components/WorkoutTitleEditSheet"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
-import type { Exercise, ExerciseLog, SetEntry, Workout as WorkoutType } from "@/lib/types"
-import { cn, fmtElapsed } from "@/lib/utils"
+import type { NavigateOptions, Tab } from "@/components/BottomNav"
+import type { Exercise, ExerciseLog, Routine, SetEntry, Workout as WorkoutType } from "@/lib/types"
+import { beats, fmtLift, summarise, type ExerciseHistory, type WorkoutSummary } from "@/lib/lifts"
+import { dismissUndo, offerUndo } from "@/lib/undo"
+import { cn, errorMessage, fmtElapsed } from "@/lib/utils"
 import { useWorkoutSession, useTick, RestDefaults } from "@/lib/session"
 import { CLOSE_WARNING_MIN, sessionDeadline } from "@/lib/session-limit"
 
@@ -39,44 +45,80 @@ function AutoCloseHint({ startedAt }: { startedAt: string }) {
   )
 }
 
-function RestTimerCard({ endsAt, onClear }: { endsAt: number; onClear: () => void }) {
-  const now = useTick(1000)
-  const remaining = Math.max(0, Math.ceil((endsAt - now) / 1000))
-  return (
-    <div className="sticky top-0 z-30 bg-background px-5 py-2">
-      <Card className="tint-blue flex items-center gap-3 p-4 shadow-soft">
-        <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary/15">
-          <Timer className="h-5 w-5" />
-        </div>
-        <div className="flex-1">
-          <p className="text-xs font-semibold uppercase tracking-wider opacity-80">
-            {remaining === 0 ? "Rest complete" : "Resting"}
-          </p>
-          <p className="num text-xl font-bold">
-            {Math.floor(remaining / 60)}:{String(remaining % 60).padStart(2, "0")}
-          </p>
-        </div>
-        <button
-          onClick={onClear}
-          aria-label="Skip rest"
-          className="flex h-8 w-8 items-center justify-center rounded-full bg-card/60 hover:bg-card"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </Card>
-    </div>
-  )
-}
-
-export function Workout() {
+export function Workout({ startRoutineId = null, onNavigate }: {
+  // Set when a routine's Start button was tapped on Home.
+  startRoutineId?: string | null
+  onNavigate?: (t: Tab, opts?: NavigateOptions) => void
+}) {
   const { user } = useAuth()
+  const userId = user?.id
   const { data: active, loading, refetch, setData: setActive } = useActiveWorkout()
   const { data: routines } = useRoutines()
-  const [starting, setStarting] = React.useState<string | null>(null)
-  const [creatingEmpty, setCreatingEmpty] = React.useState(false)
+  const [starting, setStarting] = React.useState(startRoutineId)
   const [startError, setStartError] = React.useState<string | null>(null)
+  const [summary, setSummary] = React.useState<WorkoutSummary | null>(null)
+  const [finishError, setFinishError] = React.useState<string | null>(null)
 
-  if (loading) {
+  const start = async (id: string, begin: () => Promise<unknown>) => {
+    setStarting(id)
+    setStartError(null)
+    try {
+      await begin()
+      refetch()
+    } catch (e) {
+      setStartError(errorMessage(e, "Couldn't start the workout. Please try again."))
+    } finally {
+      setStarting(null)
+    }
+  }
+
+  const startedFromHome = React.useRef(false)
+  React.useEffect(() => {
+    if (!startRoutineId || !userId || startedFromHome.current) return
+    startedFromHome.current = true
+    start(startRoutineId, () => startWorkoutFromRoutine(startRoutineId, userId))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [startRoutineId, userId])
+
+  // The session closes the moment finishing begins, so the summary has to be
+  // up before the save rather than after it.
+  const finish = async (workoutId: string, result: WorkoutSummary) => {
+    setFinishError(null)
+    setSummary(result)
+    try {
+      await finishWorkout(workoutId, result.minutes)
+      setActive(null)
+    } catch (e) {
+      setFinishError(errorMessage(e, "Couldn't save your workout."))
+      refetch()
+    }
+  }
+
+  if (summary) {
+    return (
+      <FinishSummary
+        summary={summary}
+        error={finishError}
+        onDone={() => {
+          setSummary(null)
+          if (!finishError) onNavigate?.("home")
+        }}
+      />
+    )
+  }
+
+  if (active) {
+    return (
+      <ActiveSession
+        workout={active}
+        routine={routines.find((r) => r.id === active.routineId)}
+        onFinish={finish}
+        onDiscarded={() => setActive(null)}
+      />
+    )
+  }
+
+  if (loading || (startRoutineId && starting === startRoutineId)) {
     return (
       <div className="flex flex-1 items-center justify-center py-20">
         <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
@@ -84,8 +126,7 @@ export function Workout() {
     )
   }
 
-  if (!active) {
-    return (
+  return (
       <div className="flex flex-col gap-4 pb-4">
         <ScreenHeader title="Workout" subtitle="Start a session" />
         <div className="flex flex-col gap-3 px-5">
@@ -103,19 +144,7 @@ export function Workout() {
                 {routines.map((r) => (
                   <Card key={r.id} className="overflow-hidden p-0">
                     <button
-                      onClick={async () => {
-                        if (!user) return
-                        setStarting(r.id)
-                        setStartError(null)
-                        try {
-                          await startWorkoutFromRoutine(r.id, user.id)
-                          refetch()
-                        } catch (e) {
-                          setStartError(startErrorMessage(e))
-                        } finally {
-                          setStarting(null)
-                        }
-                      }}
+                      onClick={() => userId && start(r.id, () => startWorkoutFromRoutine(r.id, userId))}
                       disabled={starting !== null}
                       className="flex w-full items-center gap-3 p-4 text-left hover:bg-secondary/40 disabled:opacity-60"
                     >
@@ -145,22 +174,10 @@ export function Workout() {
           <Button
             variant="secondary"
             size="lg"
-            disabled={creatingEmpty}
-            onClick={async () => {
-              if (!user) return
-              setCreatingEmpty(true)
-              setStartError(null)
-              try {
-                await startEmptyWorkout(user.id)
-                refetch()
-              } catch (e) {
-                setStartError(startErrorMessage(e))
-              } finally {
-                setCreatingEmpty(false)
-              }
-            }}
+            disabled={starting !== null}
+            onClick={() => userId && start("empty", () => startEmptyWorkout(userId))}
           >
-            {creatingEmpty ? <Loader2 className="h-4 w-4 animate-spin" /> : (
+            {starting === "empty" ? <Loader2 className="h-4 w-4 animate-spin" /> : (
               <><Plus className="h-4 w-4" /> Empty workout</>
             )}
           </Button>
@@ -171,24 +188,25 @@ export function Workout() {
           )}
         </div>
       </div>
-    )
-  }
-
-  return <ActiveSession workout={active} onFinished={() => setActive(null)} />
+  )
 }
 
-function startErrorMessage(e: unknown) {
-  return e instanceof Error ? e.message : "Couldn't start the workout. Please try again."
+// Later sets that still hold the same numbers as this one. Changing it is
+// taken to mean the rest of the exercise too, unless they've been set apart.
+function setsToFill(log: ExerciseLog, index: number) {
+  const { weight, reps } = log.sets[index]
+  return log.sets
+    .map((set, i) => ({ set, number: i + 1 }))
+    .filter(({ set, number }) => number > index + 1 && !set.done && set.weight === weight && set.reps === reps)
 }
 
 function ActiveSession({
-  workout, onFinished,
+  workout, routine, onFinish, onDiscarded,
 }: {
   workout: WorkoutType
-  // Called after the workout transitions to a terminal state (finish or
-  // discard). Parent uses this to clear the active workout locally instead
-  // of refetching from the server.
-  onFinished: () => void
+  routine: Routine | undefined
+  onFinish: (workoutId: string, summary: WorkoutSummary) => void
+  onDiscarded: () => void
 }) {
   // Local state is the source of truth for the active session. Mutations
   // update this optimistically and the server only confirms. We never
@@ -196,12 +214,11 @@ function ActiveSession({
   // or reload) picks up the canonical server copy.
   const [logs, setLogs] = React.useState<ExerciseLog[]>(workout.exercises)
   const [title, setTitle] = React.useState(workout.title)
-  const [finishing, setFinishing] = React.useState(false)
+  const [discarding, setDiscarding] = React.useState(false)
   const [confirmFinish, setConfirmFinish] = React.useState(false)
-  const [finishError, setFinishError] = React.useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = React.useState(false)
   const [pickerAdding, setPickerAdding] = React.useState(false)
-  const [editSet, setEditSet] = React.useState<{ set: SetEntry; exerciseName: string } | null>(null)
+  const [editSet, setEditSet] = React.useState<{ exId: string; setId: string } | null>(null)
   const [showFinishMenu, setShowFinishMenu] = React.useState(false)
   const [confirmDiscard, setConfirmDiscard] = React.useState(false)
   const [discardError, setDiscardError] = React.useState<string | null>(null)
@@ -215,7 +232,7 @@ function ActiveSession({
   // the surrounding `session` value object changes on every provider state
   // tick. Pull the stable fn refs out so effects + memoized callbacks can
   // depend on them directly and don't re-run on every collapse/rest update.
-  const { syncWorkout, startRest } = session
+  const { syncWorkout, startRest, clearRest } = session
 
   // Re-sync local state only when the workout identity changes (start /
   // resume). Deliberately doesn't depend on workout.exercises — that would
@@ -239,6 +256,14 @@ function ActiveSession({
     syncWorkout(workout.id, logIdsKey ? logIdsKey.split("|") : [])
   }, [workout.id, logIdsKey, syncWorkout])
 
+  const history = useExerciseHistory(workout.id, workout.date, logs.map((l) => l.exercise.id)).data
+  const targets = React.useMemo(
+    () => new Map(routine?.exercises.map((e) => [e.exerciseId, e.targetReps])),
+    [routine],
+  )
+
+  React.useEffect(() => dismissUndo, [])
+
   const startedAtMs = React.useMemo(() => new Date(workout.date).getTime(), [workout.date])
 
   const completedSets = logs.reduce((acc, e) => acc + e.sets.filter((s) => s.done).length, 0)
@@ -254,11 +279,13 @@ function ActiveSession({
   const logsRef = React.useRef(logs)
   React.useEffect(() => { logsRef.current = logs }, [logs])
 
-  const handleToggle = React.useCallback(async (exId: string, setId: string, exerciseName: string) => {
-    const current = logsRef.current.find((e) => e.id === exId)?.sets.find((s) => s.id === setId)
-    if (!current) return
-    if (current.weight === 0 && current.reps === 0 && !current.done) {
-      setEditSet({ set: current, exerciseName })
+  const handleToggle = React.useCallback(async (exId: string, setId: string) => {
+    const log = logsRef.current.find((e) => e.id === exId)
+    const current = log?.sets.find((s) => s.id === setId)
+    if (!log || !current) return
+    const needsWeight = current.weight === 0 && log.exercise.equipment !== "Bodyweight"
+    if (!current.done && (needsWeight || current.reps === 0)) {
+      setEditSet({ exId, setId })
       return
     }
     const next = !current.done
@@ -278,40 +305,55 @@ function ActiveSession({
     }
   }, [startRest])
 
-  const handleEditSet = React.useCallback((exId: string, setId: string, exerciseName: string) => {
-    const set = logsRef.current.find((e) => e.id === exId)?.sets.find((s) => s.id === setId)
-    if (set) setEditSet({ set, exerciseName })
+  const handleEditSet = React.useCallback((exId: string, setId: string) => setEditSet({ exId, setId }), [])
+
+  const handleDeleteSet = React.useCallback((exId: string, setId: string) => {
+    const log = logsRef.current.find((e) => e.id === exId)
+    const index = log?.sets.findIndex((s) => s.id === setId) ?? -1
+    if (!log || index < 0) return
+    const set = log.sets[index]
+    setEditSet(null)
+    setLogs((cur) => withoutSet(cur, setId))
+    const deletion = deleteSet(setId)
+    deletion.catch(() => setLogs((cur) => withSet(cur, exId, set)))
+
+    offerUndo(`Set ${index + 1} deleted`, async () => {
+      const siblings = logsRef.current.find((e) => e.id === exId)?.sets
+      if (!siblings) return
+      // A set added since the delete may have taken its number.
+      const restored = siblings.some((s) => s.setNumber === set.setNumber)
+        ? { ...set, setNumber: Math.max(...siblings.map((s) => s.setNumber)) + 1 }
+        : set
+      setLogs((cur) => withSet(cur, exId, restored))
+      // Wait for the delete, or it could land second and remove the set again.
+      try { await deletion } catch { return }
+      try { await insertSet(exId, restored) }
+      catch { setLogs((cur) => withoutSet(cur, setId)) }
+    })
   }, [])
 
-  const handleDeleteSet = React.useCallback(async (exId: string, setId: string) => {
-    const prev = logsRef.current
-    setLogs((cur) =>
-      cur.map((e) => e.id === exId ? { ...e, sets: e.sets.filter((s) => s.id !== setId) } : e)
-    )
-    try { await deleteSet(setId) }
-    catch { setLogs(prev) }
-  }, [])
+  const editLog = editSet && logs.find((l) => l.id === editSet.exId)
+  const editIndex = editLog ? editLog.sets.findIndex((s) => s.id === editSet.setId) : -1
 
-  // Sheet has already awaited the server; apply confirmed values locally.
-  const handleSetPatched = React.useCallback((setId: string, patch: SetPatch) => {
-    setLogs((cur) =>
-      cur.map((e) => ({
-        ...e,
-        sets: e.sets.map((s) => s.id === setId ? {
-          ...s,
-          weight: patch.weight,
-          reps: patch.reps,
-          rest: patch.rest ?? undefined,
-        } : s),
-      }))
-    )
-  }, [])
-
-  const handleSetDeletedFromSheet = React.useCallback((setId: string) => {
-    setLogs((cur) =>
-      cur.map((e) => ({ ...e, sets: e.sets.filter((s) => s.id !== setId) }))
-    )
-  }, [])
+  const handleSaveSet = async (log: ExerciseLog, index: number, values: SetValues, tick: boolean) => {
+    const set = log.sets[index]
+    const updates: SetUpdate[] = [{ ids: [set.id], patch: tick ? { ...values, done: true } : values }]
+    const fill = setsToFill(log, index)
+    if (fill.length > 0) {
+      const { rest, ...lift } = values
+      const restChanged = rest !== (set.rest ?? null)
+      updates.push({ ids: fill.map((f) => f.set.id), patch: restChanged ? values : lift })
+    }
+    // Starts before the save because iOS only allows sound from within the tap.
+    if (tick) startRest(values.rest ?? RestDefaults.seconds)
+    try {
+      await updateSets(updates)
+    } catch (e) {
+      if (tick) clearRest()
+      throw e
+    }
+    setLogs((cur) => withSetUpdates(cur, updates))
+  }
 
   // Per-exercise in-flight guard: a double-tap can fire two adds before logs
   // (and logsRef) commit, and both would compute the same set_number and
@@ -344,21 +386,11 @@ function ActiveSession({
     }
   }
 
-  const handleFinish = async () => {
-    setFinishing(true)
-    setFinishError(null)
-    try {
-      const elapsedSec = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000))
-      const durationMin = Math.max(1, Math.round(elapsedSec / 60))
-      await finishWorkout(workout.id, durationMin)
-      session.clearRest()
-      setConfirmFinish(false)
-      onFinished()
-    } catch (e: any) {
-      setFinishError(e?.message ?? "Failed to finish workout")
-    } finally {
-      setFinishing(false)
-    }
+  const handleFinish = () => {
+    const minutes = Math.max(1, Math.round((Date.now() - startedAtMs) / 60_000))
+    const named = logs.map((l) => ({ ...l, exercise: exerciseByLog.get(l.id) ?? l.exercise }))
+    clearRest()
+    onFinish(workout.id, summarise(title, minutes, named, history))
   }
 
   const handleDiscard = () => {
@@ -367,17 +399,17 @@ function ActiveSession({
   }
 
   const doDiscard = async () => {
-    setFinishing(true)
+    setDiscarding(true)
     setDiscardError(null)
     try {
       await discardWorkout(workout.id)
-      session.clearRest()
+      clearRest()
       setConfirmDiscard(false)
-      onFinished()
+      onDiscarded()
     } catch (e: any) {
       setDiscardError(e?.message ?? "Failed to discard workout")
     } finally {
-      setFinishing(false)
+      setDiscarding(false)
     }
   }
 
@@ -391,6 +423,7 @@ function ActiveSession({
     const snapshot = logsRef.current
     setRemovingEx(true)
     setRemoveExError(null)
+    dismissUndo()
     setLogs((cur) => cur.filter((e) => e.id !== idToRemove))
     setConfirmRemoveEx(null)
     try {
@@ -489,11 +522,6 @@ function ActiveSession({
         </Card>
       </div>
 
-      {/* Rest timer */}
-      {session.restEndsAt != null && (
-        <RestTimerCard endsAt={session.restEndsAt} onClear={session.clearRest} />
-      )}
-
       {/* Exercises */}
       <div className="flex flex-col gap-3 px-5">
         {logs.length === 0 ? (
@@ -504,6 +532,8 @@ function ActiveSession({
           const isCollapsed = session.collapsed[log.id]
           const exercise = exerciseByLog.get(log.id) ?? log.exercise
           const exCompleted = log.sets.filter((s) => s.done).length
+          const past = history[exercise.id]
+          const target = targets.get(exercise.id)
           return (
             <Card key={log.id} className="p-0 overflow-hidden">
               <div className="flex w-full items-center gap-3 p-4">
@@ -533,7 +563,11 @@ function ActiveSession({
 
               {!isCollapsed && (
                 <div className="px-4 pb-4">
-                  <div className="grid grid-cols-[28px_1fr_1fr_1fr_32px_32px] items-center gap-2 px-2 pb-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  <div className="mb-3 flex gap-2">
+                    {target && <Hint label="Target" value={fmtTarget(target)} highlight />}
+                    <Hint label="Last time" value={fmtLast(past)} />
+                  </div>
+                  <div className="grid grid-cols-[24px_1fr_1fr_40px_32px_44px] items-center gap-1.5 pb-1.5 pl-2 pr-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                     <span className="text-center">Set</span>
                     <span className="text-center">Weight</span>
                     <span className="text-center">Reps</span>
@@ -547,8 +581,8 @@ function ActiveSession({
                         key={set.id}
                         index={i + 1}
                         set={set}
+                        isPR={set.done && !!past?.best && beats(set, past.best)}
                         exId={log.id}
-                        exerciseName={exercise.name}
                         onToggle={handleToggle}
                         onEdit={handleEditSet}
                         onDelete={handleDeleteSet}
@@ -577,8 +611,8 @@ function ActiveSession({
 
       {/* Finish */}
       <div className="px-5 pt-2">
-        <Button size="lg" className="w-full" onClick={() => setConfirmFinish(true)} disabled={finishing}>
-          {finishing ? <Loader2 className="h-4 w-4 animate-spin" /> : "Finish workout"}
+        <Button size="lg" className="w-full" onClick={() => setConfirmFinish(true)}>
+          Finish workout
         </Button>
       </div>
 
@@ -594,20 +628,23 @@ function ActiveSession({
         />
       )}
 
-      {editSet && (
+      {editLog && editIndex >= 0 && (
         <SetEditorSheet
-          set={editSet.set}
-          exerciseName={editSet.exerciseName}
-          onOpenChange={(o) => !o && setEditSet(null)}
-          onPatched={handleSetPatched}
-          onDeleted={handleSetDeletedFromSheet}
+          key={editSet.setId}
+          set={editLog.sets[editIndex]}
+          setNumber={editIndex + 1}
+          exerciseName={(exerciseByLog.get(editLog.id) ?? editLog.exercise).name}
+          alsoFills={setsToFill(editLog, editIndex).map((f) => f.number)}
+          onClose={() => setEditSet(null)}
+          onSave={(values, tick) => handleSaveSet(editLog, editIndex, values, tick)}
+          onDelete={() => handleDeleteSet(editLog.id, editSet.setId)}
         />
       )}
 
       {confirmFinish && (
         <ConfirmDialog
           open={confirmFinish}
-          onOpenChange={(o) => { setConfirmFinish(o); if (!o) setFinishError(null) }}
+          onOpenChange={setConfirmFinish}
           title="Finish workout?"
           description={
             completedSets < totalSets
@@ -616,8 +653,6 @@ function ActiveSession({
           }
           confirmLabel="Finish"
           tone="info"
-          busy={finishing}
-          error={finishError}
           onConfirm={handleFinish}
         />
       )}
@@ -629,7 +664,7 @@ function ActiveSession({
           title="Discard this workout?"
           description="All sets in this session will be lost. This can't be undone."
           confirmLabel="Discard"
-          busy={finishing}
+          busy={discarding}
           error={discardError}
           onConfirm={doDiscard}
         />
@@ -664,68 +699,88 @@ function ActiveSession({
 type SetRowProps = {
   index: number
   set: SetEntry
+  isPR: boolean
   exId: string
-  exerciseName: string
-  onToggle: (exId: string, setId: string, exerciseName: string) => void
-  onEdit: (exId: string, setId: string, exerciseName: string) => void
+  onToggle: (exId: string, setId: string) => void
+  onEdit: (exId: string, setId: string) => void
   onDelete: (exId: string, setId: string) => void
 }
 
 const SetRow = React.memo(function SetRow({
-  index, set, exId, exerciseName, onToggle, onEdit, onDelete,
+  index, set, isPR, exId, onToggle, onEdit, onDelete,
 }: SetRowProps) {
-  const handleEdit = () => onEdit(exId, set.id, exerciseName)
+  const handleEdit = () => onEdit(exId, set.id)
+  const value = "num flex h-11 items-baseline justify-center gap-0.5 rounded-md text-[15px] font-semibold leading-[2.75rem] hover:bg-secondary/60"
   return (
     <div
       className={cn(
-        "grid grid-cols-[28px_1fr_1fr_1fr_32px_32px] items-center gap-2 rounded-lg px-2 py-2 transition-colors",
+        "grid grid-cols-[24px_1fr_1fr_40px_32px_44px] items-center gap-1.5 rounded-xl py-1 pl-2 pr-1 transition-colors",
         set.done && "bg-primary/10"
       )}
     >
       <span className={cn("text-center text-xs font-semibold", set.done ? "text-primary" : "text-muted-foreground")}>{index}</span>
       <button
         onClick={handleEdit}
-        className="num flex items-baseline justify-center gap-0.5 rounded-md px-1 py-0.5 text-sm font-semibold hover:bg-secondary/60"
+        className={value}
       >
-        {set.weight}
+        {set.weight || "–"}
         <span className="text-[10px] font-normal text-muted-foreground">kg</span>
       </button>
       <button
         onClick={handleEdit}
-        className="num flex items-baseline justify-center gap-0.5 rounded-md px-1 py-0.5 text-sm font-semibold hover:bg-secondary/60"
+        className={value}
       >
-        {set.reps}
+        {set.reps || "–"}
         <span className="text-[10px] font-normal text-muted-foreground">reps</span>
       </button>
       <button
         onClick={handleEdit}
-        className="num rounded-md py-0.5 text-center text-xs text-muted-foreground hover:bg-secondary/60"
+        className="num h-11 rounded-md text-center text-xs text-muted-foreground hover:bg-secondary/60"
       >
         {set.rest != null && set.rest > 0 ? fmtRest(set.rest) : "—"}
       </button>
       <button
         onClick={() => onDelete(exId, set.id)}
-        className="flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-        aria-label="Delete set"
+        className="flex h-11 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+        aria-label={`Delete set ${index}`}
       >
         <Trash2 className="h-3.5 w-3.5" />
       </button>
       <button
-        onClick={() => onToggle(exId, set.id, exerciseName)}
+        onClick={() => onToggle(exId, set.id)}
         aria-label={set.done ? `Mark set ${index} not done` : `Mark set ${index} done`}
         aria-pressed={set.done}
         className={cn(
-          "flex h-8 w-8 items-center justify-center rounded-lg transition-all",
+          "flex h-11 w-11 items-center justify-center rounded-xl transition-all",
           set.done
             ? "gradient-primary text-white shadow-soft"
             : "bg-secondary text-muted-foreground hover:bg-secondary/70 ring-inset-border"
         )}
       >
-        {set.isPR && set.done ? <Trophy className="h-3.5 w-3.5" /> : <Check className="h-4 w-4" strokeWidth={3} />}
+        {isPR ? <Trophy className="h-[18px] w-[18px]" /> : <Check className="h-[18px] w-[18px]" strokeWidth={3} />}
       </button>
     </div>
   )
 })
+
+function Hint({ label, value, highlight = false }: { label: string; value: string; highlight?: boolean }) {
+  return (
+    <div className={cn("min-w-0 flex-1 rounded-lg px-2.5 py-2", highlight ? "tint-blue" : "bg-secondary")}>
+      <p className={cn("text-[11px] leading-tight", !highlight && "text-muted-foreground")}>{label}</p>
+      <p className="num truncate text-sm font-bold">{value}</p>
+    </div>
+  )
+}
+
+// Targets are free text: "8", "8-12", but also things like "AMRAP".
+function fmtTarget(target: string) {
+  return /^[\d\s–-]+$/.test(target) ? `${target.trim()} reps` : target
+}
+
+function fmtLast(past: ExerciseHistory | undefined) {
+  if (past?.last === undefined) return "–"
+  return past.last ? fmtLift(past.last) : "First time"
+}
 
 function fmtRest(seconds: number) {
   if (seconds < 60) return `${seconds}s`
