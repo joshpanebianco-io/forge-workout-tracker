@@ -19,11 +19,11 @@ function UndoToast() {
   return (
     <div role="status">
       {undo && (
-        <div className="pointer-events-auto flex animate-fade-in items-center justify-between rounded-2xl bg-slate-900 py-1 pl-4 pr-1.5 text-sm text-white shadow-lg">
+        <div className="pointer-events-auto flex animate-fade-in items-center justify-between rounded-2xl border bg-card py-1 pl-4 pr-1.5 text-sm text-card-foreground shadow-lg shadow-slate-900/15">
           {undo.message}
           <button
             onClick={() => { dismissUndo(); undo.onUndo() }}
-            className="h-11 rounded-xl px-4 font-bold text-blue-300 hover:bg-white/10"
+            className="h-11 rounded-xl px-4 font-bold text-primary hover:bg-secondary"
           >
             Undo
           </button>
