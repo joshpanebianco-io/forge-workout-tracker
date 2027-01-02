@@ -1,13 +1,21 @@
-import { Timer, X } from "lucide-react"
+import { GripVertical, Timer, X } from "lucide-react"
 import { Card } from "@/components/ui/card"
+import { OfflineBanner } from "./OfflineBanner"
+import { useEdgeDrag } from "@/lib/edge-drag"
 import { useTick, useWorkoutSession } from "@/lib/session"
 import { dismissUndo, useUndo } from "@/lib/undo"
+import { cn } from "@/lib/utils"
 
-// Sits just above the bottom nav on every tab.
-export function Dock({ onOpenWorkout }: { onOpenWorkout: () => void }) {
+// Floats over every tab, from the status bar down to the bottom nav.
+export function Dock({ online, showBanner, onOpenWorkout }: {
+  online: boolean
+  showBanner: boolean
+  onOpenWorkout: () => void
+}) {
   const { restEndsAt } = useWorkoutSession()
   return (
-    <div className="pointer-events-none fixed inset-x-3 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] z-30 flex flex-col gap-2 md:absolute">
+    <div className="pointer-events-none fixed inset-x-3 bottom-[calc(5.75rem+env(safe-area-inset-bottom))] top-[max(env(safe-area-inset-top),0.5rem)] z-30 flex flex-col gap-2 md:absolute md:top-11">
+      {showBanner && <OfflineBanner online={online} />}
       <UndoToast />
       {restEndsAt != null && <RestBar endsAt={restEndsAt} onOpenWorkout={onOpenWorkout} />}
     </div>
@@ -17,7 +25,7 @@ export function Dock({ onOpenWorkout }: { onOpenWorkout: () => void }) {
 function UndoToast() {
   const undo = useUndo()
   return (
-    <div role="status">
+    <div role="status" className="mt-auto">
       {undo && (
         <div className="pointer-events-auto flex animate-fade-in items-center justify-between rounded-2xl border bg-card py-1 pl-4 pr-1.5 text-sm text-card-foreground shadow-lg shadow-slate-900/15">
           {undo.message}
@@ -34,16 +42,30 @@ function UndoToast() {
 }
 
 function RestBar({ endsAt, onOpenWorkout }: { endsAt: number; onOpenWorkout: () => void }) {
-  const { adjustRest, clearRest } = useWorkoutSession()
+  const { adjustRest, clearRest, restAtTop, moveRest } = useWorkoutSession()
+  const { bar, moveTo } = useEdgeDrag(restAtTop, moveRest)
   const now = useTick(1000)
   const remaining = Math.max(0, Math.ceil((endsAt - now) / 1000))
   return (
-    <div className="pointer-events-auto rounded-2xl shadow-lg shadow-slate-900/15">
+    <div
+      {...bar}
+      className={cn(
+        "pointer-events-auto cursor-grab touch-none select-none rounded-2xl shadow-lg shadow-slate-900/15 active:cursor-grabbing",
+        restAtTop && "-order-1",
+      )}
+    >
     <Card className="tint-blue flex items-center gap-1.5 p-2">
+      <button
+        onClick={() => moveTo(!restAtTop)}
+        aria-label={`Move rest timer to the ${restAtTop ? "bottom" : "top"}`}
+        className="-mr-1.5 flex h-11 w-8 shrink-0 cursor-[inherit] items-center justify-center rounded-xl"
+      >
+        <GripVertical className="h-5 w-5 opacity-70" />
+      </button>
       <button
         onClick={onOpenWorkout}
         aria-label="Back to workout"
-        className="flex h-11 min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2 text-left"
+        className="flex h-11 min-w-0 flex-1 items-center gap-2.5 rounded-xl px-1 text-left"
       >
         <Timer className="h-5 w-5 shrink-0" />
         <span>

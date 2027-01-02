@@ -1,6 +1,8 @@
 import * as React from "react"
 
 const STORAGE_KEY = "forge.session.v1"
+// Kept apart from the session, which starts empty with each workout.
+const REST_POSITION_KEY = "forge.rest-position"
 const DEFAULT_REST_SECONDS = 90
 
 type Persisted = {
@@ -54,10 +56,12 @@ type SessionContextValue = {
   restEndsAt: number | null
   restDurationMs: number | null
   collapsed: Record<string, boolean>
+  restAtTop: boolean
   syncWorkout: (workoutId: string | null, knownExerciseIds: string[]) => void
   startRest: (seconds: number) => void
   adjustRest: (deltaSeconds: number) => void
   clearRest: () => void
+  moveRest: (toTop: boolean) => void
   toggleCollapsed: (id: string) => void
   setCollapsed: (id: string, value: boolean) => void
 }
@@ -66,6 +70,7 @@ const SessionContext = React.createContext<SessionContextValue | null>(null)
 
 export function WorkoutSessionProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = React.useState<Persisted>(() => load())
+  const [restAtTop, setRestAtTop] = React.useState(() => window.localStorage.getItem(REST_POSITION_KEY) === "top")
 
   // Debounce the localStorage write. JSON.stringify + setItem on every state
   // change (toggle, collapse, rest tick boundary) is synchronous I/O on the
@@ -195,6 +200,11 @@ export function WorkoutSessionProvider({ children }: { children: React.ReactNode
     }))
   }, [])
 
+  const moveRest = React.useCallback((toTop: boolean) => {
+    setRestAtTop(toTop)
+    window.localStorage.setItem(REST_POSITION_KEY, toTop ? "top" : "bottom")
+  }, [])
+
   const toggleCollapsed = React.useCallback((id: string) => {
     setState((s) => ({
       ...s,
@@ -214,8 +224,9 @@ export function WorkoutSessionProvider({ children }: { children: React.ReactNode
     restEndsAt: state.restEndsAt,
     restDurationMs: state.restDurationMs,
     collapsed: state.collapsed,
-    syncWorkout, startRest, adjustRest, clearRest, toggleCollapsed, setCollapsed,
-  }), [state, syncWorkout, startRest, adjustRest, clearRest, toggleCollapsed, setCollapsed])
+    restAtTop,
+    syncWorkout, startRest, adjustRest, clearRest, moveRest, toggleCollapsed, setCollapsed,
+  }), [state, restAtTop, syncWorkout, startRest, adjustRest, clearRest, moveRest, toggleCollapsed, setCollapsed])
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>
 }
