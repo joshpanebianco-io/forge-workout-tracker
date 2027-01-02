@@ -27,14 +27,16 @@ function UndoToast() {
   return (
     <div role="status" className="mt-auto">
       {undo && (
-        <div className="pointer-events-auto flex animate-fade-in items-center justify-between rounded-2xl border bg-card py-1 pl-4 pr-1.5 text-sm text-card-foreground shadow-lg shadow-slate-900/15">
-          {undo.message}
-          <button
-            onClick={() => { dismissUndo(); undo.onUndo() }}
-            className="h-11 rounded-xl px-4 font-bold text-primary hover:bg-secondary"
-          >
-            Undo
-          </button>
+        <div className="pointer-events-auto animate-fade-in rounded-2xl shadow-lg shadow-slate-900/15">
+          <Card className="tint-blue flex items-center justify-between gap-3 p-2 pl-4 text-sm font-semibold">
+            {undo.message}
+            <button
+              onClick={() => { dismissUndo(); undo.onUndo() }}
+              className="h-11 shrink-0 rounded-xl bg-card px-4 font-bold active:scale-95"
+            >
+              Undo
+            </button>
+          </Card>
         </div>
       )}
     </div>
